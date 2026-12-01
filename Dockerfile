@@ -12,7 +12,7 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Build Go backend (static binary) + UPX 压缩
-FROM golang:1.25-alpine AS gb
+FROM golang:1.26-alpine AS gb
 RUN apk add --no-cache ca-certificates tzdata upx
 WORKDIR /app
 COPY go.mod go.sum ./

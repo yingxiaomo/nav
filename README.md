@@ -17,7 +17,7 @@
     <a href="https://github.com/yingxiaomo/nav/actions">
       <img src="https://img.shields.io/github/actions/workflow/status/yingxiaomo/nav/docker-publish.yml?style=flat-square" alt="build" />
     </a>
-    <img src="https://img.shields.io/badge/Go-1.25-blue?style=flat-square&logo=go" alt="go" />
+    <img src="https://img.shields.io/badge/Go-1.26-blue?style=flat-square&logo=go" alt="go" />
     <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react" alt="react" />
     <img src="https://img.shields.io/badge/docker%20image-15MB-2496ED?style=flat-square&logo=docker" alt="size" />
   </p>
@@ -149,7 +149,7 @@ npx gh-pages -d out --nojekyll   # 或手动把 out/ 推到 gh-pages 分支（�
 
 | 层 | 技术 |
 |-------|------------|
-| 后端 | **Go 1.25** — 单二进制，零运行时依赖 |
+| 后端 | **Go 1.26** — 单二进制，零运行时依赖 |
 | 前端 | **Next.js 16** + **React 19** + **Tailwind CSS 4** + shadcn/ui |
 | 数据库 | **SQLite**（纯 Go 实现 modernc.org/sqlite） |
 | 容器 | **FROM scratch** — 15MB 镜像，无 OS 层 |

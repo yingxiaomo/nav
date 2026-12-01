@@ -25,7 +25,7 @@ Clean Nav 是一个**极简 Homelab 导航页**，工程决策始终以**轻量�
 | 层 | 技术 |
 |----|------|
 | 前端 | Next.js 16 (App Router) · React 19 · Tailwind 4 · shadcn/ui · zustand · TanStack Query · Fuse.js · dnd-kit |
-| 后端 | Go 1.25+ · `modernc.org/sqlite`（纯 Go）· 标准库 `net/http` ServeMux |
+| 后端 | Go 1.26+ · `modernc.org/sqlite`（纯 Go）· 标准库 `net/http` ServeMux |
 | 容器 | 多阶段构建 → `FROM scratch` |
 
 ## 三、目录结构

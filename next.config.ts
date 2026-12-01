@@ -2,8 +2,11 @@
 
 const isExportMode = process.env.DOCKER_BUILD !== "true" && !process.env.VERCEL;
 const isProduction = process.env.NODE_ENV === "production";
+const basePath = process.env.NEXT_PUBLIC_BASE_PATH || "";
 
 const nextConfig: NextConfig = {
+  basePath,
+  env: { NEXT_PUBLIC_BASE_PATH: basePath },
   output: process.env.DOCKER_BUILD === "true" 
     ? "standalone" 
     : (process.env.VERCEL ? undefined : "export"),
@@ -37,13 +40,17 @@ const nextConfig: NextConfig = {
   // Turbopack configuration
   turbopack: {},
   
-  // 开发环境：将 /api/v1 代理到后端，避免浏览器跨域问题
-  ...(isExportMode && !process.env.VERCEL && !process.env.DOCKER_BUILD ? {
+  // 开发环境：将 API 和上传资源代理到后端，避免浏览器跨域问题
+  ...(process.env.NODE_ENV !== "production" && !process.env.VERCEL && !process.env.DOCKER_BUILD ? {
     async rewrites() {
       return [
         {
           source: '/api/:path*',
           destination: 'http://localhost:8642/api/:path*',
+        },
+        {
+          source: '/uploads/:path*',
+          destination: 'http://localhost:8642/uploads/:path*',
         },
       ];
     },

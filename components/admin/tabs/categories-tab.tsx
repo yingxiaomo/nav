@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { req, API, Category, ConfirmState } from '../admin-tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Plus, Pencil, Trash2, Check, X, Folder } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function CategoriesTab({ showConfirm }: { showConfirm: (opts: Omit<ConfirmState, 'open'>) => void }) {
   const [cats, setCats] = useState<Category[]>([]);
@@ -23,7 +24,8 @@ export default function CategoriesTab({ showConfirm }: { showConfirm: (opts: Omi
 
   const addCat = async () => {
     if (!newTitle.trim()) return;
-    await req('POST', `${API}/categories`, { title: newTitle.trim() });
+    const { ok, data } = await req<{ error?: string }>('POST', `${API}/categories`, { title: newTitle.trim() });
+    if (!ok) { toast.error(data.error || '添加失败'); return; }
     setNewTitle('');
     load();
   };
@@ -34,7 +36,8 @@ export default function CategoriesTab({ showConfirm }: { showConfirm: (opts: Omi
       description: '确定删除此分类？书签也会一起删除',
       variant: 'destructive',
       onConfirm: async () => {
-        await req('DELETE', `${API}/categories/${id}`);
+        const { ok, data } = await req<{ error?: string }>('DELETE', `${API}/categories/${id}`);
+        if (!ok) { toast.error(data.error || '删除失败'); return; }
         load();
       },
     });
@@ -42,7 +45,8 @@ export default function CategoriesTab({ showConfirm }: { showConfirm: (opts: Omi
 
   const saveCat = async (id: string, title: string, icon: string) => {
     if (!title.trim()) return;
-    await req('PUT', `${API}/categories/${id}`, { title: title.trim(), icon: icon.trim() || undefined });
+    const { ok, data } = await req<{ error?: string }>('PUT', `${API}/categories/${id}`, { title: title.trim(), icon: icon.trim() || undefined });
+    if (!ok) { toast.error(data.error || '保存失败'); return; }
     setEditing(null);
     load();
   };

@@ -202,6 +202,20 @@ var dummyHash = func() []byte {
 	return h
 }()
 
+const (
+	// 用户名会成为限流键并写入日志：不设上限时匿名请求可塞入接近 10MB 的
+	// 用户名，每个 IP 被封前约占 300MB 内存直到 TTL 清理
+	maxUsernameBytes = 128
+	// bcrypt 只接受 72 字节以内的密码，超出时 GenerateFromPassword 返回错误
+	maxPasswordBytes = 72
+	// 首次初始化只在进程启动后这段时间内开放：部署后到站长完成初始化之间，
+	// 能访问端口的任何人都可抢先注册管理员
+	setupWindow = 15 * time.Minute
+)
+
+// setupDeadline 在包初始化（即进程启动）时确定
+var setupDeadline = time.Now().Add(setupWindow)
+
 // ===== Handlers =====
 
 // Login handles POST /api/v1/auth/login
@@ -219,6 +233,11 @@ func (h *Handler) Login() http.HandlerFunc {
 		}
 		if body.Username == "" || body.Password == "" {
 			model.RespondError(w, http.StatusBadRequest, "请输入用户名和密码")
+			return
+		}
+		// 必须在登记限流名额之前拦截，超长用户名不进入限流表与日志
+		if len(body.Username) > maxUsernameBytes {
+			model.RespondError(w, http.StatusBadRequest, "用户名过长")
 			return
 		}
 
@@ -316,6 +335,10 @@ func (h *Handler) Setup() http.HandlerFunc {
 			model.RespondError(w, http.StatusBadRequest, "管理员账号已配置，不能重复初始化")
 			return
 		}
+		if time.Now().After(setupDeadline) {
+			model.RespondError(w, http.StatusForbidden, "初始化窗口已过期，请重启服务后在 15 分钟内完成初始化")
+			return
+		}
 
 		var body struct {
 			Username string `json:"username"`
@@ -333,8 +356,16 @@ func (h *Handler) Setup() http.HandlerFunc {
 			model.RespondError(w, http.StatusBadRequest, "用户名至少 2 个字符")
 			return
 		}
+		if len(body.Username) > maxUsernameBytes {
+			model.RespondError(w, http.StatusBadRequest, "用户名最多 128 字节（中文约 42 个字）")
+			return
+		}
 		if len(body.Password) < 6 {
 			model.RespondError(w, http.StatusBadRequest, "密码至少 6 位")
+			return
+		}
+		if len(body.Password) > maxPasswordBytes {
+			model.RespondError(w, http.StatusBadRequest, "密码最多 72 字节（中文约 24 个字）")
 			return
 		}
 
@@ -416,6 +447,10 @@ func (h *Handler) ChangePassword() http.HandlerFunc {
 		}
 		if len(body.NewPassword) < 6 {
 			model.RespondError(w, http.StatusBadRequest, "新密码至少 6 位")
+			return
+		}
+		if len(body.NewPassword) > maxPasswordBytes {
+			model.RespondError(w, http.StatusBadRequest, "新密码最多 72 字节（中文约 24 个字）")
 			return
 		}
 

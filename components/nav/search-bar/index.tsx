@@ -9,7 +9,7 @@ import { LinkItem } from "@/lib/types";
 import { openExternalUrl } from "@/lib/utils/url";
 import { request } from "@/lib/utils/api";
 import Fuse, { type IFuseOptions } from "fuse.js";
-import { STORAGE_CONFIG_KEY } from "@/lib/adapters/storage";
+import { useStorageConfig } from "@/lib/hooks/use-storage-config";
 import { useUIStore } from "@/lib/stores";
 
 const ENGINES = [
@@ -63,6 +63,29 @@ export const SearchBar = React.forwardRef<HTMLInputElement, SearchBarProps>(
   const { history, addSearch, removeSearch, clearHistory } = useSearchHistory();
     const containerRef = useRef<HTMLDivElement>(null);
     const blurTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const requestVersion = useRef(0);
+    const { config, getEffectiveConfig } = useStorageConfig();
+    const configKey = JSON.stringify(config);
+
+    useEffect(() => {
+      const invalidate = () => {
+        requestVersion.current++;
+        setGlobalResults([]);
+        setWebSuggestions([]);
+        setShowDropdown(false);
+        setSelectedIdx(-1);
+      };
+      invalidate();
+      // 订阅共享认证状态，连同一次渲染内的 logout/login 翻转也必须失效。
+      const unsubscribe = useUIStore.subscribe((state, previous) => {
+        if (state.authLoggedIn !== previous.authLoggedIn) invalidate();
+      });
+      return () => {
+        unsubscribe();
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- 失效计数器而非 DOM ref，清理时就要最新值
+        requestVersion.current++;
+      };
+    }, [configKey]);
 
     // ── Fuse.js 模糊搜索实例 ──────────────────────────────
     const fuse = useMemo(
@@ -149,73 +172,52 @@ export const SearchBar = React.forwardRef<HTMLInputElement, SearchBarProps>(
 
     // ── 输入变化 ──────────────────────────────────────────
     const handleInputChange = async (val: string) => {
+      const version = ++requestVersion.current;
+      const sc = getEffectiveConfig();
+      const requestConfig = JSON.stringify(sc);
+      const loggedIn = useUIStore.getState().authLoggedIn;
+      const isCurrent = () => version === requestVersion.current &&
+        loggedIn === useUIStore.getState().authLoggedIn &&
+        requestConfig === JSON.stringify(getEffectiveConfig());
       setQuery(val);
+      setWebSuggestions([]);
+      setGlobalResults([]);
       if (engine.url === "local") onLocalSearch?.(val);
 
-      // 获取网络搜索建议（后端已配置时）
-      let hasWebResults = false;
-      let hasGlobalResults = false;
-      if (val.trim().length >= 2) {
-        try {
-          const configRaw = localStorage.getItem(STORAGE_CONFIG_KEY);
-          // api-server 空 baseUrl = 同源模式（Docker 零配置部署）：请求打到本站后端
-          const sc = configRaw ? JSON.parse(configRaw) : null;
-          const isApiServer = sc?.type === 'api-server' &&
-            (sc.apiServer?.baseUrl || useUIStore.getState().deployMode === 'backend');
-          if (sc && isApiServer) {
-            const baseUrl = (sc.apiServer?.baseUrl || '').replace(/\/$/, '');
-            const token = sc.apiServer?.token;
-            const headers: Record<string, string> = {};
-            if (token) headers['Authorization'] = `Bearer ${token}`;
-            const suggest = await request<{ suggestions?: string[] }>(baseUrl, `/api/v1/suggest?q=${encodeURIComponent(val.trim())}&source=google`, { headers });
-            if (suggest.ok) {
-              setWebSuggestions(suggest.data.suggestions || []);
-              hasWebResults = (suggest.data.suggestions?.length ?? 0) > 0;
-            } else {
-              setWebSuggestions([]);
-            }
-            // 后端聚合搜索（书签/笔记/监控）；失败时保留空结果并记录——
-            // 便于区分"没有结果"与"后端故障"
-            const search = await request<unknown>(baseUrl, `/api/v1/search?q=${encodeURIComponent(val.trim())}`, { headers });
-            if (search.ok) {
-              const results = search.data;
-              const globals: SuggestionItem[] = (Array.isArray(results) ? results : [])
-                .filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && "title" in r)
-                .map((r) => ({ kind: "global" as const, title: String(r.title), url: typeof r.url === "string" ? r.url : undefined, type: typeof r.type === "string" ? r.type : "", icon: typeof r.icon === "string" ? r.icon : undefined }));
-              setGlobalResults(globals);
-              hasGlobalResults = globals.length > 0;
-            } else {
-              console.warn("[search] 后端聚合搜索失败", search.status);
-              setGlobalResults([]);
-            }
-          } else {
-            setWebSuggestions([]);
-            setGlobalResults([]);
-          }
-        } catch {
-          setWebSuggestions([]);
-          setGlobalResults([]);
-        }
-      } else {
+      const hasLocal = val.trim()
+        ? history.some(h => h.toLowerCase().includes(val.trim().toLowerCase())) || fuse.search(val.trim()).length > 0
+        : history.length > 0;
+      setShowDropdown(hasLocal);
+      setSelectedIdx(hasLocal ? 0 : -1);
+      const isApiServer = sc?.type === 'api-server' &&
+        (sc.apiServer?.baseUrl || useUIStore.getState().deployMode === 'backend');
+      if (val.trim().length < 2 || !isApiServer) return;
+
+      try {
+        const configuredUrl = (sc.apiServer?.baseUrl || '').trim();
+        const baseUrl = (configuredUrl && !/^https?:\/\//i.test(configuredUrl)
+          ? `http://${configuredUrl}` : configuredUrl).replace(/\/+$/, '');
+        const headers: Record<string, string> = {};
+        if (sc.apiServer?.token) headers.Authorization = `Bearer ${sc.apiServer.token}`;
+        const suggest = await request<{ suggestions?: string[] }>(baseUrl, `/api/v1/suggest?q=${encodeURIComponent(val.trim())}&source=google`, { headers });
+        if (!isCurrent()) return;
+        const web = suggest.ok ? suggest.data.suggestions || [] : [];
+        setWebSuggestions(web);
+        const search = await request<unknown>(baseUrl, `/api/v1/search?q=${encodeURIComponent(val.trim())}`, { headers });
+        if (!isCurrent()) return;
+        const globals: SuggestionItem[] = (search.ok && Array.isArray(search.data) ? search.data : [])
+          .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object' && 'title' in r &&
+            (loggedIn || r.type === 'bookmark'))
+          .map(r => ({ kind: 'global' as const, title: String(r.title), url: typeof r.url === 'string' ? r.url : undefined, type: typeof r.type === 'string' ? r.type : '', icon: typeof r.icon === 'string' ? r.icon : undefined }));
+        if (!search.ok) console.warn('[search] 后端聚合搜索失败', search.status);
+        setGlobalResults(globals);
+        const hasResults = hasLocal || web.length > 0 || globals.length > 0;
+        setShowDropdown(hasResults);
+        setSelectedIdx(hasResults ? 0 : -1);
+      } catch {
+        if (!isCurrent()) return;
         setWebSuggestions([]);
         setGlobalResults([]);
-      }
-
-      if (val.trim()) {
-        const matches = history.filter((h) =>
-          h.toLowerCase().includes(val.toLowerCase()),
-        );
-        const hasLocal = matches.length > 0 || fuse.search(val.trim()).length > 0;
-        // 有本地匹配或网络建议时都显示下拉
-        if (hasLocal || hasWebResults || hasGlobalResults) {
-          setShowDropdown(true);
-          setSelectedIdx(0);
-        } else {
-          setShowDropdown(false);
-        }
-      } else {
-        setShowDropdown(history.length > 0);
-        if (history.length > 0) setSelectedIdx(0);
       }
     };
 
@@ -256,11 +258,16 @@ export const SearchBar = React.forwardRef<HTMLInputElement, SearchBarProps>(
         return;
       }
 
-      // 选中了历史 → 填入 + 搜索
-      const searchQuery =
-        selectedIdx >= 0
-          ? (suggestions[selectedIdx] as Extract<SuggestionItem, { kind: "history" }>).query
-          : query.trim();
+      // 选中了全局结果且带链接 → 与点击一致直接打开；无链接的落到下方按输入内容搜索
+      const selected = selectedIdx >= 0 ? suggestions[selectedIdx] : undefined;
+      if (selected?.kind === "global" && selected.url) {
+        closeDropdown();
+        openExternalUrl(selected.url);
+        return;
+      }
+
+      // 选中了历史 → 填入 + 搜索；其余情况按输入内容搜索
+      const searchQuery = selected?.kind === "history" ? selected.query : query.trim();
       if (!searchQuery) return;
 
       addSearch(searchQuery);

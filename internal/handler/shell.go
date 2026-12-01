@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/YingXiaoMo/nav/internal/remote"
+	"github.com/YingXiaoMo/nav/internal/secret"
 	navsession "github.com/YingXiaoMo/nav/internal/session"
 )
 
@@ -74,6 +77,10 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 			return
 		}
 		defer conn.Close()
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stopWS := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stopWS()
 
 		// 单帧上限：resize/auth 控制帧与终端粘贴均远小于 1MB，
 		// 防止恶意超大帧整块读入内存（OOM 放大）
@@ -102,19 +109,12 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 			return
 		}
 		host, user, pass := auth.Host, auth.User, auth.Pass
-		port := auth.Port
-		if port == 0 {
-			port = 22
+		pass, err = secret.Decrypt(pass)
+		if err != nil {
+			_ = ww.writeMessage(websocket.TextMessage, []byte("\r\nSSH 密码不可用，请检查服务端加密密钥\r\n"))
+			return
 		}
-
-		// 兼容 host 已带端口、或是完整 URL
-		addr := host
-		if u, err := parseSSHHost(host); err == nil {
-			addr = u
-		}
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			addr = net.JoinHostPort(addr, strconv.Itoa(port))
-		}
+		addr := sshAddr(host, auth.Port)
 
 		sshConfig := &ssh.ClientConfig{
 			User: user,
@@ -132,19 +132,52 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 			Timeout:         10 * time.Second,
 		}
 
-		client, err := ssh.Dial("tcp", addr, sshConfig)
+		type frame struct {
+			kind int
+			data []byte
+		}
+		frames := make(chan frame)
+		readerDone := make(chan struct{})
+		// 握手期间也读取关闭帧，浏览器断开即可取消 SSH 建连。
+		go func() {
+			defer close(readerDone)
+			defer cancel()
+			for {
+				kind, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				select {
+				case frames <- frame{kind, data}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		defer func() {
+			cancel()
+			_ = conn.Close()
+			<-readerDone
+		}()
+
+		setupCtx, setupCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer setupCancel()
+		client, err := remote.DialSSH(setupCtx, addr, sshConfig)
 		if err != nil {
 			_ = ww.writeMessage(websocket.TextMessage, []byte("\r\nSSH 连接失败: "+err.Error()+"\r\n"))
 			return
 		}
 		defer client.Close()
+		stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
+		defer stopClient()
+		stopSetup := context.AfterFunc(setupCtx, func() { _ = client.Close() })
+		defer stopSetup()
 
 		session, err := client.NewSession()
 		if err != nil {
 			_ = ww.writeMessage(websocket.TextMessage, []byte("\r\nSSH 会话创建失败: "+err.Error()+"\r\n"))
 			return
 		}
-		defer session.Close()
 
 		modes := ssh.TerminalModes{
 			ssh.ECHO:          1,
@@ -177,6 +210,10 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 			return
 		}
 
+		if !stopSetup() || setupCtx.Err() != nil {
+			return
+		}
+		setupCancel()
 		_ = ww.writeMessage(websocket.TextMessage, []byte("\x1b[32mSSH 已连接 "+user+"@"+addr+"\x1b[0m\r\n"))
 
 		// 会话凭据留存，stdin 每条消息复核：登出/改密轮换密钥后，
@@ -197,9 +234,10 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 		closeAll := func() {
 			// 关整个 client（TCP）而非仅 session channel：远端不响应
 			// channel-close 时 session.Wait() 也能解除阻塞
-			_ = session.Close()
-			_ = client.Close()
+			cancel()
 			_ = conn.Close()
+			_ = client.Close()
+			_ = session.Close()
 		}
 
 		// 会话撤销 ticker：登出/改密轮换密钥后 30s 内主动断开——
@@ -274,18 +312,24 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 		go func() {
 			defer wg.Done()
 			for {
-				msgType, msg, err := conn.ReadMessage()
-				if err != nil {
-					_ = session.Close()
+				var input frame
+				select {
+				case input = <-frames:
+				case <-ctx.Done():
+					closeAll()
 					return
 				}
+				msgType, msg := input.kind, input.data
 				if !sessionValid() {
 					_ = ww.writeMessage(websocket.TextMessage, []byte("\r\n会话已失效，连接关闭\r\n"))
 					closeAll()
 					return
 				}
 				if msgType == websocket.BinaryMessage {
-					_, _ = stdin.Write(msg)
+					if _, err := stdin.Write(msg); err != nil {
+						closeAll()
+						return
+					}
 					continue
 				}
 				var resize struct {
@@ -312,10 +356,26 @@ func (h *Handler) SSHWebSocket() http.HandlerFunc {
 		}()
 
 		_ = session.Wait()
-		// 立即关连接解除各泵阻塞，不等到 defer（写阻塞路径下 defer 不够及时）
-		_ = conn.Close()
+		// 先关闭 TCP，再等待泵退出，避免 channel-close 或写阻塞拖住清理。
+		closeAll()
 		wg.Wait()
 	}
+}
+
+// sshAddr 拼出 SSH 拨号地址，WS 终端与 /ssh/exec 共用：兼容 host 已带端口、裸 IPv6 或完整 URL，
+// 只在没带端口时补上 port（0 视为 22）。直接拼接会把 "ip:2222" 变成 "ip:2222:22"、裸 IPv6 连错主机。
+func sshAddr(host string, port int) string {
+	if port == 0 {
+		port = 22
+	}
+	addr := host
+	if u, err := parseSSHHost(host); err == nil {
+		addr = u
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		addr = net.JoinHostPort(addr, strconv.Itoa(port))
+	}
+	return addr
 }
 
 // parseSSHHost 从可能的 URL 或 host:port 中提取主机名

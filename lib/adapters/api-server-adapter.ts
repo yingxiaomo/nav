@@ -1,5 +1,11 @@
-import { DataSchema } from "../types/types";
+import { DataSchema, type LinkItem } from "../types/types";
 import type { ApiServerSettings, StorageAdapter } from "./types";
+
+export interface ApiServerSaveMetadata {
+  deletedCategoryIds?: string[];
+  deletedTodoIds?: string[];
+  deletedNoteIds?: string[];
+}
 
 export class ApiServerAdapter implements StorageAdapter {
   private baseUrl: string;
@@ -24,15 +30,14 @@ export class ApiServerAdapter implements StorageAdapter {
     return fetch(url, { ...options, headers });
   }
 
-  async load(): Promise<DataSchema | null> {
-    try {
-      const res = await this.request('/api/v1/data');
-      if (!res.ok) return null;
-      return res.json() as Promise<DataSchema>;
-    } catch (err) {
-      console.warn('[ApiServerAdapter] load failed:', err);
-      return null;
+  async load(): Promise<DataSchema> {
+    const res = await this.request('/api/v1/data');
+    // 401/5xx/SPA 回退的 HTML 都是加载失败：返回 null 会被当成"没有数据"，随后用本地旧数据覆盖后端
+    if (!res.ok || !ApiServerAdapter.isJsonResponse(res)) {
+      const body = await res.json().catch(() => null) as { message?: string } | null;
+      throw new Error(body?.message || `后端数据加载失败 (${res.status})`);
     }
+    return res.json() as Promise<DataSchema>;
   }
 
   /**
@@ -43,9 +48,35 @@ export class ApiServerAdapter implements StorageAdapter {
     return (res.headers.get('content-type') || '').includes('application/json');
   }
 
-  async save(data: DataSchema): Promise<boolean> {
+  async save(data: DataSchema, metadata?: ApiServerSaveMetadata): Promise<boolean> {
+    const orderedLinks = (items: LinkItem[]): LinkItem[] => items.map((item, order) => ({
+      ...item,
+      order,
+      ...(item.children ? { children: orderedLinks(item.children) } : {}),
+    }));
+    const payload: DataSchema & ApiServerSaveMetadata = {
+      ...data,
+      categories: data.categories.map((category, order) => ({
+        ...category,
+        order,
+        links: orderedLinks(category.links),
+      })),
+    };
+    for (const [field, deletedField] of [
+      ['categories', 'deletedCategoryIds'], ['todos', 'deletedTodoIds'], ['notes', 'deletedNoteIds'],
+    ] as const) {
+      const items = payload[field];
+      if (!Array.isArray(items)) continue;
+      // 同一 id 只 upsert 一次，且不能同时删除；缺失数组不代表清空。
+      const unique = [...new Map(items.map(item => [item.id, item])).values()];
+      Object.assign(payload, { [field]: unique });
+      if (metadata?.[deletedField]) {
+        const ids = new Set(unique.map(item => item.id));
+        payload[deletedField] = [...new Set(metadata[deletedField])].filter(id => !ids.has(id));
+      }
+    }
     try {
-      const res = await this.request('/api/v1/data', { method: 'PUT', body: JSON.stringify(data) });
+      const res = await this.request('/api/v1/data', { method: 'PUT', body: JSON.stringify(payload) });
       return res.ok && ApiServerAdapter.isJsonResponse(res);
     } catch (err) {
       console.warn('[ApiServerAdapter] save failed:', err);
@@ -71,6 +102,6 @@ export class ApiServerAdapter implements StorageAdapter {
     onProgress?.(100);
     if (!res.ok) throw new Error('上传失败');
     const data = await res.json();
-    return data.url;
+    return this.baseUrl ? new URL(data.url, `${this.baseUrl}/`).toString() : data.url;
   }
 }

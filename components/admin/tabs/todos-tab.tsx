@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { req, API, TodoItem } from '../admin-tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Plus, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function TodosTab() {
   const [todos, setTodos] = useState<TodoItem[]>([]);
@@ -20,20 +21,24 @@ export default function TodosTab() {
 
   const addTodo = async () => {
     if (!newText.trim()) return;
-    await req('POST', `${API}/todos`, { text: newText.trim() });
+    const { ok, data } = await req<{ error?: string }>('POST', `${API}/todos`, { text: newText.trim() });
+    if (!ok) { toast.error(data.error || '添加失败'); return; }
     setNewText('');
     load();
   };
 
   const delTodo = async (id: string) => {
-    await req('DELETE', `${API}/todos/${id}`);
+    const { ok, data } = await req<{ error?: string }>('DELETE', `${API}/todos/${id}`);
+    if (!ok) { toast.error(data.error || '删除失败'); return; }
     load();
   };
 
   const toggleTodo = async (id: string) => {
     const t = todos.find(x => x.id === id);
     if (!t) return;
-    await req('PUT', `${API}/todos/${id}`, { completed: !t.completed });
+    // 后端按整行更新，必须带上 text，否则勾选会清空内容
+    const { ok, data } = await req<{ error?: string }>('PUT', `${API}/todos/${id}`, { text: t.text, completed: !t.completed });
+    if (!ok) { toast.error(data.error || '更新失败'); return; }
     load();
   };
 

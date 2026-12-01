@@ -11,13 +11,15 @@ import { toast } from "sonner";
 import { useUIStore } from "@/lib/stores";
 import type { DataSchema } from "@/lib/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { withBasePath } from "@/lib/utils/paths";
 
 interface StorageTabProps {
   config: StorageConfig;
   setConfig: (config: StorageConfig) => void;
   localData: DataSchema;
   setLocalData: (data: DataSchema) => void;
-  onSave: (newData: DataSchema) => Promise<void>;
+  onSave: (newData: DataSchema) => Promise<boolean | void>;
+  dataReady?: boolean;
 }
 
 const DEFAULT_GITHUB: GithubRepoSettings = { token: "", owner: "", repo: "", branch: "main", path: "public/data.json" };
@@ -27,7 +29,7 @@ const DEFAULT_GIST: GistSettings = { token: "", gistId: "", filename: "nav-data.
 const DEFAULT_DROPBOX: DropboxSettings = { token: "", path: "/nav-data.json" };
 const DEFAULT_GOOGLE_DRIVE: GoogleDriveSettings = { token: "", fileId: "", filename: "nav-data.json" };
 
-export function StorageTab({ config, setConfig, localData, setLocalData, onSave }: StorageTabProps) {
+export function StorageTab({ config, setConfig, localData, setLocalData, onSave, dataReady = true }: StorageTabProps) {
   const [isTesting, setIsTesting] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
@@ -50,7 +52,11 @@ export function StorageTab({ config, setConfig, localData, setLocalData, onSave 
     if (newType === 'api-server' && !backendAvailable) {
       toast.warning('后端似乎暂未就绪，可稍后重试', { description: '选择后保存若失败，请确认后端已启动' });
     }
-    setConfig({ ...config, type: newType });
+    setConfig({
+      ...config,
+      type: newType,
+      ...(newType === 'api-server' && !config.apiServer ? { apiServer: { baseUrl: '', token: '' } } : {}),
+    });
   };
 
   const updateGithub = (fields: Partial<GithubRepoSettings>) => {
@@ -116,18 +122,19 @@ export function StorageTab({ config, setConfig, localData, setLocalData, onSave 
     setIsResetting(true);
     setConfirmDialog(null);
     try {
-      const res = await fetch("/data.json");
+      const res = await fetch(withBasePath("/data.json"));
       if (!res.ok) { toast.error("无法加载默认模板"); setIsResetting(false); return; }
       const template = await res.json();
       const merged: DataSchema = {
         ...template,
         settings: { ...localData.settings, ...template.settings, wallpaperList: localData.settings.wallpaperList || template.settings.wallpaperList },
-        todos: [],
-        notes: [],
+        // 只替换书签（与确认文案一致），现有待办和笔记原样保留
+        todos: localData.todos,
+        notes: localData.notes,
       };
       setLocalData(merged);
       localStorage.setItem("clean-nav-local-data", JSON.stringify(merged));
-      await onSave(merged);
+      if (!await onSave(merged)) throw new Error("同步失败");
       toast.success("已恢复默认模板并同步到云端");
       window.location.reload();
     } catch {
@@ -148,7 +155,7 @@ export function StorageTab({ config, setConfig, localData, setLocalData, onSave 
       cleared.settings = { ...cleared.settings, wallpaperList: localData.settings.wallpaperList || [] };
       setLocalData(cleared);
       localStorage.setItem("clean-nav-local-data", JSON.stringify(cleared));
-      await onSave(cleared);
+      if (!await onSave(cleared)) throw new Error("同步失败");
       toast.success("已清空所有书签并同步到云端");
       window.location.reload();
     } catch {
@@ -546,7 +553,7 @@ export function StorageTab({ config, setConfig, localData, setLocalData, onSave 
                 variant="outline"
                 className="w-full gap-2 text-red-500 hover:text-red-400 border-red-500/30 hover:border-red-500/50"
                 onClick={() => setConfirmDialog({ phase: 'first', action: 'reset' })}
-                disabled={isResetting || isClearing}
+                disabled={!dataReady || isResetting || isClearing}
             >
                 {isResetting ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -561,7 +568,7 @@ export function StorageTab({ config, setConfig, localData, setLocalData, onSave 
                 variant="outline"
                 className="w-full gap-2 text-destructive hover:text-destructive border-destructive/30"
                 onClick={() => setConfirmDialog({ phase: 'first', action: 'clear' })}
-                disabled={isClearing || isResetting}
+                disabled={!dataReady || isClearing || isResetting}
             >
                 {isClearing ? (
                     <Loader2 className="w-4 h-4 animate-spin" />

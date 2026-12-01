@@ -3,9 +3,12 @@ package queries
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"github.com/YingXiaoMo/nav/internal/model"
 )
+
+var ErrBookmarkHasChildren = errors.New("bookmark with children cannot change category")
 
 type ReorderItem struct {
 	ID    string `json:"id"`
@@ -123,13 +126,42 @@ func CreateBookmark(ctx context.Context, db *sql.DB, input model.BookmarkInput) 
 }
 
 func UpdateBookmark(ctx context.Context, db *sql.DB, id string, input model.BookmarkInput) (int64, error) {
-	result, err := db.ExecContext(ctx,
-		`UPDATE bookmarks SET category_id = ?, title = ?, url = ?, icon = ?, description = ?, parent_id = ?, is_folder = ? WHERE id = ?`,
-		input.CategoryID, input.Title, input.URL, input.Icon, input.Description, nullIfEmpty(input.ParentID), boolToInt(input.IsFolder), id)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	defer tx.Rollback()
+
+	var currentCategory string
+	if err := tx.QueryRowContext(ctx, `SELECT category_id FROM bookmarks WHERE id = ?`, id).Scan(&currentCategory); err != nil {
+		return 0, err
+	}
+	parentID := input.ParentID
+	if currentCategory != input.CategoryID {
+		var hasChildren bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bookmarks WHERE parent_id = ?)`, id).Scan(&hasChildren); err != nil {
+			return 0, err
+		}
+		if hasChildren {
+			return 0, ErrBookmarkHasChildren
+		}
+		parentID = ""
+	}
+
+	result, err := tx.ExecContext(ctx,
+		`UPDATE bookmarks SET category_id = ?, title = ?, url = ?, icon = ?, description = ?, parent_id = ?, is_folder = ? WHERE id = ?`,
+		input.CategoryID, input.Title, input.URL, input.Icon, input.Description, nullIfEmpty(parentID), boolToInt(input.IsFolder), id)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func DeleteBookmark(ctx context.Context, db *sql.DB, id string) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -120,6 +121,8 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 
 // run 执行服务初始化流程，可单元测试
 func run(ctx context.Context, cfg Config) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	database, err := db.Open(cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("数据库初始化失败: %w", err)
@@ -167,6 +170,7 @@ func run(ctx context.Context, cfg Config) error {
 	}
 	healthChecker := service.NewHealthChecker(database, hcNotifier)
 	healthChecker.Start(ctx)
+	defer healthChecker.Stop()
 	slog.Info("健康检查服务已启动")
 
 	// Docker stats snapshotter
@@ -174,6 +178,7 @@ func run(ctx context.Context, cfg Config) error {
 	if dockerSvc != nil {
 		dockerSnap = service.NewDockerSnapshotter(dockerSvc)
 		dockerSnap.Start(ctx)
+		defer dockerSnap.Stop()
 		slog.Info("Docker stats 快照服务已启动")
 	}
 
@@ -201,6 +206,7 @@ func run(ctx context.Context, cfg Config) error {
 				cmdHandler.LLM = aiCfg
 			}
 			tgBot.Start(cmdHandler)
+			defer tgBot.Stop()
 			slog.Info("TG Bot 已启动")
 		}
 	}
@@ -249,28 +255,77 @@ func run(ctx context.Context, cfg Config) error {
 		Addr:         ":" + strconv.Itoa(cfg.Port),
 		Handler:      rootHandler,
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		WriteTimeout: writeTimeout,
 		IdleTimeout:  120 * time.Second,
 	}
+	return serve(ctx, srv)
+}
 
-	// Graceful shutdown
+// writeTimeout 须长于处理器内部最长超时（SSH exec 与 LLM 调用均为 30s）：
+// 两者相等时超时错误响应写不出去，客户端只收到 EOF。SSE 日志流每次写前
+// 自行续期写截止时间，WebSocket 升级后清除截止时间，均不受此值影响。
+const writeTimeout = 45 * time.Second
+
+// isStreamRequest 识别长连接端点（handler.RegisterRoutes 里的 WebSocket 终端与
+// SSE 日志流）：Shutdown 不会等它们自行结束（WebSocket 已被 Hijack、不受跟踪；
+// 日志 follow 永不返回），必须在关闭开始时主动取消，否则会拖满整个关闭超时。
+func isStreamRequest(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/api/v1/ws/") ||
+		strings.HasPrefix(r.URL.Path, "/api/v1/admin/docker/logs/")
+}
+
+// cancelStreamsOnShutdown 让长连接请求的上下文随 stop 一起取消，其余请求原样放行。
+func cancelStreamsOnShutdown(stop context.Context, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isStreamRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stopAfter := context.AfterFunc(stop, cancel)
+		defer stopAfter()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func serve(ctx context.Context, srv *http.Server) error {
+	// 请求上下文不随关闭信号取消：Shutdown 期间在途请求（写库事务）照常完成，
+	// Shutdown 返回（或超时强关）后才取消。历史问题：BaseContext 直接用信号
+	// 上下文，SIGTERM 一到在途事务即被 database/sql 回滚。
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	streamCtx, cancelStreams := context.WithCancel(baseCtx)
+	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	srv.Handler = cancelStreamsOnShutdown(streamCtx, srv.Handler)
+	srv.RegisterOnShutdown(cancelStreams)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		slog.Info("收到关闭信号，开始优雅关闭...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdownCtx)
-		if tgBot != nil {
-			tgBot.Stop()
+		err := srv.Shutdown(shutdownCtx)
+		if err != nil {
+			_ = srv.Close()
 		}
-		healthChecker.Stop()
-		slog.Info("服务已完全关闭")
+		done <- err
 	}()
 
 	slog.Info("Nav Server 启动", "addr", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	err := srv.ListenAndServe()
+	cancel() // 启动失败也必须收回关闭协程。
+	shutdownErr := <-done
+	if err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("服务异常退出: %w", err)
 	}
+	if shutdownErr != nil {
+		return fmt.Errorf("服务关闭失败: %w", shutdownErr)
+	}
+	slog.Info("HTTP 服务已关闭")
 	return nil
 }
 
@@ -282,15 +337,8 @@ func main() {
 
 	cfg := loadConfig()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		cancel()
-	}()
 
 	if err := run(ctx, cfg); err != nil {
 		slog.Error("服务启动失败", "error", err)

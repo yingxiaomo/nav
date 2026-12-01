@@ -21,6 +21,7 @@ import { Brain, TerminalSquare } from "lucide-react";
 
 import { useWallpaper, useNavData, useKeyboardShortcuts, useBackendCheck } from "@/lib";
 import { openExternalUrl } from "@/lib/utils/url";
+import { withBasePath } from "@/lib/utils/paths";
 import { useUIStore } from "@/lib/stores";
 import { clearSensitiveLocalData } from "@/lib/utils/local-cleanup";
 import { useAuthStatus } from "@/lib/hooks/use-auth-status";
@@ -55,6 +56,7 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
   const {
     data,
     isReady,
+    isDataReady,
     isSaving,
     hasUnsavedChanges,
     syncError,
@@ -128,7 +130,8 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
   useKeyboardShortcuts([
     {
       key: 'meta+s',
-      handler: () => handleSave(data),
+      // 设置打开时由设置对话框保存草稿；这里再存会把主数据当成最新内容提交
+      handler: () => { if (!useUIStore.getState().isSettingsOpen) handleSave(data); },
       label: '保存并同步',
       category: 'global',
       allowInInputs: true,
@@ -147,20 +150,6 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
       allowInInputs: true,
     },
     {
-      key: 'meta+t',
-      handler: () => togglePanel('ssh'),
-      label: 'SSH 终端',
-      category: 'global',
-      allowInInputs: true,
-    },
-    {
-      key: 'meta+n',
-      handler: () => setSettingsOpen(true),
-      label: '添加链接',
-      category: 'global',
-      allowInInputs: true,
-    },
-    {
       key: 'meta+,',
       handler: () => setSettingsOpen(!useUIStore.getState().isSettingsOpen),
       label: '打开设置',
@@ -172,6 +161,8 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
       handler: () => {
         // 层级 1：⌘K 面板打开 → 关闭
         if (isCommandPaletteOpen) { setCommandPaletteOpen(false); return; }
+        // 设置对话框及其中的嵌套弹层由 Radix 按层处理 Esc；这里再关会连同草稿关掉整个设置
+        if (isSettingsOpen) return;
         // 层级 2：搜索框聚焦 → 失焦并清空搜索
         if (document.activeElement === searchInputRef.current) {
           searchInputRef.current?.blur();
@@ -183,7 +174,7 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
         // 层级 4：快捷键帮助面板打开 → 关闭
         if (isCheatSheetOpen) { closeAllPanels(); return; }
         // 层级 5：有面板打开 → 关闭所有浮动 UI
-        if (activePanel !== null || isSettingsOpen) { closeAllPanels(); return; }
+        if (activePanel !== null) { closeAllPanels(); return; }
       },
       label: '关闭面板 / 返回上级',
       category: 'global',
@@ -235,7 +226,7 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
                 <div className="relative">
                     <div className="h-16 w-16 rounded-full bg-white/10 flex items-center justify-center overflow-hidden">
                         <Image
-                            src="/icon/logo.png"
+                            src={withBasePath("/icon/logo.png")}
                             alt="Logo"
                             width={48}
                             height={48}
@@ -273,6 +264,7 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
             <ErrorBoundary name="settings" fallback={<div className="w-10 h-10" />}>
               <SettingsDialog
                 data={data}
+                dataReady={isDataReady}
                 onSave={(newData) => handleSave(newData)}
                 isSaving={isSaving}
                 hasUnsavedChanges={hasUnsavedChanges}
@@ -329,7 +321,8 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
                   ref={folderNavRef}
                   categories={displayCategories}
                   onReorder={searchQuery ? undefined : handleReorder}
-                  onLinkReorder={handleLinkReorder}
+                  // 搜索结果只含命中的链接，按它整体替换会丢掉没搜到的链接
+                  onLinkReorder={searchQuery ? undefined : handleLinkReorder}
                   displayMode={data.settings.homeLayout}
                   pinnedLinks={data.pinnedLinks || []}
                   onPinLink={handlePinLink}
@@ -371,10 +364,13 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
           )}
         </ErrorBoundary>
         <ErrorBoundary name="ssh-terminal" fallback={null}>
-          {deployMode === 'backend' && authLoggedIn && activePanel === 'ssh' && (
-            <ResizablePanel title="SSH 终端" icon={<TerminalSquare className="w-5 h-5 text-green-500" />} defaultWidth={960} defaultHeight={540} onClose={() => togglePanel('ssh')} zIndex={101} onFocus={() => setActivePanel('ssh')}>
-              <SSHTerminalPanel />
-            </ResizablePanel>
+          {deployMode === 'backend' && authLoggedIn && (
+            // 常驻挂载：切换面板、最小化、关闭、Esc 只隐藏；卸载会断开全部 SSH 会话（远端进程收到 SIGHUP）
+            <div hidden={activePanel !== 'ssh'}>
+              <ResizablePanel title="SSH 终端" icon={<TerminalSquare className="w-5 h-5 text-green-500" />} defaultWidth={960} defaultHeight={540} onClose={() => togglePanel('ssh')} zIndex={101} onFocus={() => setActivePanel('ssh')}>
+                <SSHTerminalPanel />
+              </ResizablePanel>
+            </div>
           )}
         </ErrorBoundary>
       </main>

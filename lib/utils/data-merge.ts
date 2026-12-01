@@ -1,7 +1,7 @@
 /**
  * 数据合并工具（纯函数，无 React 依赖）
  */
-import type { Category } from '../types/types';
+import type { Category, LinkItem } from '../types/types';
 
 /**
  * 合并两个数组。
@@ -84,5 +84,35 @@ export function mergeCategories(
     return { ...remoteCat, links: mergedLinks };
   };
 
-  return mergeItems(remoteCats, localCats, mergeCategoryLinks, baseCatIds);
+  return dedupeLinks(mergeItems(remoteCats, localCats, mergeCategoryLinks, baseCatIds), localCats);
+}
+
+/**
+ * 移动链接不更新时间戳，合并会让同一 id 同时留在旧位置（远端版本）和新位置（本地版本）。
+ * 对整棵树按链接 id 去重：保留本地所在的那一层，本地没有该 id 时保留第一次出现的位置。
+ */
+function dedupeLinks(cats: Category[], localCats: Category[]): Category[] {
+  const parentsOf = (list: Category[]) => {
+    const parents = new Map<string, string[]>();
+    const walk = (items: LinkItem[], parent: string) => items.forEach(item => {
+      parents.set(item.id, [...(parents.get(item.id) || []), parent]);
+      if (item.children) walk(item.children, `f:${item.id}`);
+    });
+    list.forEach(c => walk(c.links || [], `c:${c.id}`));
+    return parents;
+  };
+  const merged = parentsOf(cats);
+  if ([...merged.values()].every(p => p.length === 1)) return cats;
+  const local = parentsOf(localCats);
+  const keeper = new Map([...merged].map(([id, parents]) => {
+    const own = local.get(id)?.[0];
+    return [id, own && parents.includes(own) ? own : parents[0]] as const;
+  }));
+  const seen = new Set<string>();
+  const prune = (items: LinkItem[], parent: string): LinkItem[] => items.flatMap(item => {
+    if (seen.has(item.id) || keeper.get(item.id) !== parent) return [];
+    seen.add(item.id);
+    return [item.children ? { ...item, children: prune(item.children, `f:${item.id}`) } : item];
+  });
+  return cats.map(c => ({ ...c, links: prune(c.links || [], `c:${c.id}`) }));
 }

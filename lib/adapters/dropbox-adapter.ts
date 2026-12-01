@@ -17,25 +17,22 @@ export class DropboxAdapter implements StorageAdapter {
   }
 
   async load(): Promise<DataSchema | null> {
-    if (!this.config.token || !this.config.path) return null;
-    try {
-      const response = await fetch("https://api.dropboxapi.com/2/files/download", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.config.token}`,
-          "Dropbox-API-Arg": JSON.stringify({ path: this.config.path }),
-        },
-      });
-      if (!response.ok) {
-        if (response.status === 404) return null;
-        throw new Error(`Dropbox 下载失败: ${response.statusText}`);
-      }
-      const content = await response.text();
-      return JSON.parse(content) as DataSchema;
-    } catch (error) {
-      console.warn("Dropbox load error:", error);
-      return null;
+    if (!this.config.token || !this.config.path) throw new Error("Dropbox 配置不完整");
+    const response = await fetch("https://api.dropboxapi.com/2/files/download", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.config.token}`,
+        "Dropbox-API-Arg": JSON.stringify({ path: this.config.path }),
+      },
+    });
+    if (!response.ok) {
+      // Dropbox 对不存在的路径返回 409 path/not_found：文件还没建，保存时会创建；其它失败要抛出
+      const detail = await response.text().catch(() => "");
+      if (response.status === 404 || (response.status === 409 && detail.includes("path/not_found"))) return null;
+      throw new Error(`Dropbox 下载失败: ${response.status} ${response.statusText}`);
     }
+    const content = await response.text();
+    return content ? JSON.parse(content) as DataSchema : null;
   }
 
   async save(data: DataSchema): Promise<boolean> {

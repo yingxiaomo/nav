@@ -33,6 +33,7 @@ func TestCheckTarget_OK(t *testing.T) {
 	defer database.Close()
 
 	hc := NewHealthChecker(database)
+	defer hc.Stop()
 	target, err := hc.AddTarget(model.MonitorTargetInput{
 		Name: "test", URL: ts.URL,
 	})
@@ -74,6 +75,7 @@ func TestUptime_FromHistory(t *testing.T) {
 	defer database.Close()
 
 	hc := NewHealthChecker(database)
+	defer hc.Stop()
 	target, err := hc.AddTarget(model.MonitorTargetInput{Name: "t", URL: "http://example.invalid"})
 	if err != nil {
 		t.Fatalf("AddTarget: %v", err)
@@ -106,6 +108,7 @@ func TestCheckTarget_404(t *testing.T) {
 	defer database.Close()
 
 	hc := NewHealthChecker(database)
+	defer hc.Stop()
 	target, err := hc.AddTarget(model.MonitorTargetInput{
 		Name: "notfound", URL: ts.URL,
 	})

@@ -74,6 +74,13 @@ export function BookmarkSidebar({ categories, pinnedLinks, onPinLink, onUnpinLin
   const setSidebarCollapsed = useUIStore(s => s.setSidebarCollapsed);
   const [navHistory, setNavHistory] = useState<TreeNode[][]>([tree]);
   const [navTitles, setNavTitles] = useState<string[]>(["书签"]);
+  // navHistory 存的是节点快照：数据更新（含挂载后才到的远端数据）时回到最新根层，否则展开后仍显示旧树
+  const [navTree, setNavTree] = useState(tree);
+  if (navTree !== tree) {
+    setNavTree(tree);
+    setNavHistory([tree]);
+    setNavTitles(["书签"]);
+  }
 
   const currentNodes = navHistory[navHistory.length - 1];
   const currentTitle = navTitles[navTitles.length - 1];
@@ -168,7 +175,8 @@ export function BookmarkSidebar({ categories, pinnedLinks, onPinLink, onUnpinLin
             currentNodes.map((node) => {
               const isLink = node.type === "link";
               const hasChildren = node.children && node.children.length > 0;
-              const pinned = isLink ? isLinkPinned(node.id.split("-sub-").pop() || node.id) : false;
+              // 节点 id 带层级前缀，嵌套链接无法还原，直接用原始链接 id 判断
+              const pinned = isLink ? isLinkPinned((node.original as LinkItem).id) : false;
               const iconSrc = isLink && node.url
                 ? (() => { try { return generateFaviconUrl(new URL(node.url).hostname); } catch { return null; } })()
                 : null;

@@ -280,6 +280,7 @@ export function AddLinkTab({ localData, setLocalData, storageConfig }: AddLinkTa
                     ) : (
                         <div className="flex gap-2 animate-in fade-in slide-in-from-left-1 duration-200">
                             <Input 
+                                data-inline-edit
                                 value={newFolderName}
                                 onChange={e => setNewFolderName(e.target.value)}
                                 placeholder="输入文件夹名称"

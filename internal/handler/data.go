@@ -23,11 +23,12 @@ type categoryExport struct {
 	Links     []model.LinkItem `json:"links"`
 }
 
+// todos/notes 用 omitzero：匿名时置 nil 省略键，登录后即使为空也输出 []。
 type dataExport struct {
 	Settings    model.SiteSettings `json:"settings"`
 	Categories  []categoryExport   `json:"categories"`
-	Todos       []model.Todo       `json:"todos,omitempty"`
-	Notes       []model.Note       `json:"notes,omitempty"`
+	Todos       []model.Todo       `json:"todos,omitzero"`
+	Notes       []model.Note       `json:"notes,omitzero"`
 	PinnedLinks []model.LinkItem   `json:"pinnedLinks,omitempty"`
 }
 
@@ -43,11 +44,14 @@ type categoryImport struct {
 }
 
 type dataImport struct {
-	Settings    json.RawMessage  `json:"settings"`
-	Categories  []categoryImport `json:"categories"`
-	Todos       []model.Todo     `json:"todos,omitempty"`
-	Notes       []model.Note     `json:"notes,omitempty"`
-	PinnedLinks []model.LinkItem `json:"pinnedLinks,omitempty"`
+	Settings           json.RawMessage  `json:"settings"`
+	Categories         []categoryImport `json:"categories"`
+	Todos              []model.Todo     `json:"todos,omitempty"`
+	Notes              []model.Note     `json:"notes,omitempty"`
+	PinnedLinks        json.RawMessage  `json:"pinnedLinks"`
+	DeletedCategoryIDs []string         `json:"deletedCategoryIds,omitempty"`
+	DeletedTodoIDs     []string         `json:"deletedTodoIds,omitempty"`
+	DeletedNoteIDs     []string         `json:"deletedNoteIds,omitempty"`
 }
 
 // ===== 辅助函数 =====
@@ -101,13 +105,26 @@ func bookmarksToTree(bms []model.Bookmark) []model.LinkItem {
 	return items
 }
 
-// saveLinksTree 递归保存书签/文件夹树（直接使用 *sql.Tx 执行）
-func saveLinksTree(ctx context.Context, tx *sql.Tx, categoryID, parentID string, links []model.LinkItem, now int64) error {
+// appendLinkIDs 收集各层书签 id，供保存前统一删除。
+func appendLinkIDs(ids []string, links []model.LinkItem) []string {
+	for _, link := range links {
+		if link.ID != "" {
+			ids = append(ids, link.ID)
+		}
+		ids = appendLinkIDs(ids, link.Children)
+	}
+	return ids
+}
+
+// saveLinksTree 递归保存书签/文件夹树（直接使用 *sql.Tx 执行）。
+// seen 跨整个 payload 记录已用 id：重复 id 换新 id 保存，两处都保留，不因主键冲突整体回滚。
+func saveLinksTree(ctx context.Context, tx *sql.Tx, categoryID, parentID string, links []model.LinkItem, now int64, seen map[string]bool) error {
 	for i, link := range links {
 		linkID := link.ID
-		if linkID == "" {
+		if linkID == "" || seen[linkID] {
 			linkID = model.NewID()
 		}
+		seen[linkID] = true
 		createdAt := link.UpdatedAt
 		if createdAt == 0 {
 			createdAt = now
@@ -133,7 +150,7 @@ func saveLinksTree(ctx context.Context, tx *sql.Tx, categoryID, parentID string,
 		}
 
 		if len(link.Children) > 0 {
-			if err := saveLinksTree(ctx, tx, categoryID, linkID, link.Children, now); err != nil {
+			if err := saveLinksTree(ctx, tx, categoryID, linkID, link.Children, now, seen); err != nil {
 				return err
 			}
 		}
@@ -297,120 +314,121 @@ func (h *Handler) PutData() http.HandlerFunc {
 
 		now := model.Now()
 
-		// 分类 + 书签（增量）：只处理 body 提供的分类，未提供的分类不受影响
-		if body.Categories != nil {
-			if len(body.Categories) == 0 {
-				if _, err := tx.ExecContext(r.Context(), `DELETE FROM bookmarks`); err != nil {
-					slog.Error("清空书签失败", "error", err)
+		// 显式删除与增量 upsert 共用事务；未列出的记录继续保留。
+		for _, deletion := range []struct {
+			table string
+			ids   []string
+		}{
+			{"categories", body.DeletedCategoryIDs},
+			{"todos", body.DeletedTodoIDs},
+			{"notes", body.DeletedNoteIDs},
+		} {
+			for _, id := range deletion.ids {
+				if _, err := tx.ExecContext(r.Context(), "DELETE FROM "+deletion.table+" WHERE id = ?", id); err != nil {
+					slog.Error("删除数据失败", "error", err, "table", deletion.table)
 					model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 					return
-				}
-				if _, err := tx.ExecContext(r.Context(), `DELETE FROM categories`); err != nil {
-					slog.Error("清空分类失败", "error", err)
-					model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-					return
-				}
-			} else {
-				for _, cat := range body.Categories {
-					catID := cat.ID
-					if catID == "" {
-						catID = model.NewID()
-					}
-					createdAt := cat.UpdatedAt
-					if createdAt == 0 {
-						createdAt = now
-					}
-
-					if _, err := tx.ExecContext(r.Context(),
-						`INSERT INTO categories (id, title, icon, "order", created_at) VALUES (?, ?, ?, ?, ?)
-						 ON CONFLICT(id) DO UPDATE SET title = ?, icon = ?, "order" = ?`,
-						catID, cat.Title, cat.Icon, cat.Order, createdAt,
-						cat.Title, cat.Icon, cat.Order); err != nil {
-						slog.Error("插入分类失败", "error", err)
-						model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-						return
-					}
-
-					if _, err := tx.ExecContext(r.Context(), `DELETE FROM bookmarks WHERE category_id = ?`, catID); err != nil {
-						slog.Error("清空分类书签失败", "error", err)
-						model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-						return
-					}
-
-					if len(cat.Links) > 0 {
-						if err := saveLinksTree(r.Context(), tx, catID, "", cat.Links, now); err != nil {
-							slog.Error("保存书签树失败", "error", err)
-							model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-							return
-						}
-					}
 				}
 			}
 		}
 
-		// 待办（增量）：只处理 body 提供的待办
-		if body.Todos != nil {
-			if len(body.Todos) == 0 {
-				if _, err := tx.ExecContext(r.Context(), `DELETE FROM todos`); err != nil {
-					slog.Error("清空待办失败", "error", err)
-					model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-					return
-				}
-			} else {
-				for _, todo := range body.Todos {
-					todoID := todo.ID
-					if todoID == "" {
-						todoID = model.NewID()
-					}
-					createdAt := todo.CreatedAt
-					if createdAt == 0 {
-						createdAt = now
-					}
-					completed := 0
-					if todo.Completed {
-						completed = 1
-					}
+		// 分类 + 书签（增量）：空数组与缺省一样不删除任何分类，删除只走 deletedCategoryIds。
+		// links 为 nil 时只 upsert 分类行；非 nil（含 []）时整体替换该分类的书签。
+		// 必须非 nil：nil 会编码成 null，json_each 产出 NULL 行，下面的 NOT 判断随之变成 NULL。
+		replacedCats, linkIDs := []string{}, []string{}
+		for _, cat := range body.Categories {
+			if cat.Links != nil {
+				replacedCats = append(replacedCats, cat.ID)
+				linkIDs = appendLinkIDs(linkIDs, cat.Links)
+			}
+		}
+		// 插入前删除待重建集合：被替换分类的书签，加上 payload 各层出现的 id（可能还在 payload
+		// 之外的分类里，如 TG /organize 刚移走的书签）。集合外的子项先挂到根上，
+		// 免得 parent_id 级联删掉其它分类里、payload 未提及的书签。
+		catsJSON, _ := json.Marshal(replacedCats)
+		idsJSON, _ := json.Marshal(linkIDs)
+		const inRebuild = `(category_id IN (SELECT value FROM json_each(?1)) OR id IN (SELECT value FROM json_each(?2)))`
+		for _, query := range []string{
+			`UPDATE bookmarks SET parent_id = NULL WHERE NOT ` + inRebuild + ` AND parent_id IN (SELECT id FROM bookmarks WHERE ` + inRebuild + `)`,
+			`DELETE FROM bookmarks WHERE ` + inRebuild,
+		} {
+			if _, err := tx.ExecContext(r.Context(), query, string(catsJSON), string(idsJSON)); err != nil {
+				slog.Error("清理待重建书签失败", "error", err)
+				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+				return
+			}
+		}
+		seen := map[string]bool{}
+		for _, cat := range body.Categories {
+			catID := cat.ID
+			if catID == "" {
+				catID = model.NewID()
+			}
+			createdAt := cat.UpdatedAt
+			if createdAt == 0 {
+				createdAt = now
+			}
 
-					if _, err := tx.ExecContext(r.Context(),
-						`INSERT INTO todos (id, text, completed, created_at) VALUES (?, ?, ?, ?)
-						 ON CONFLICT(id) DO UPDATE SET text = ?, completed = ?`,
-						todoID, todo.Text, completed, createdAt, todo.Text, completed); err != nil {
-						slog.Error("插入待办失败", "error", err)
-						model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-						return
-					}
-				}
+			// created_at 即导出的 updatedAt，不随之更新的话前端每次拉取都判定本地较新。
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO categories (id, title, icon, "order", created_at) VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET title = ?, icon = ?, "order" = ?, created_at = ?`,
+				catID, cat.Title, cat.Icon, cat.Order, createdAt,
+				cat.Title, cat.Icon, cat.Order, createdAt); err != nil {
+				slog.Error("插入分类失败", "error", err)
+				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+				return
+			}
+
+			if err := saveLinksTree(r.Context(), tx, catID, "", cat.Links, now, seen); err != nil {
+				slog.Error("保存书签树失败", "error", err)
+				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+				return
 			}
 		}
 
-		// 笔记（增量）：只处理 body 提供的笔记
-		if body.Notes != nil {
-			if len(body.Notes) == 0 {
-				if _, err := tx.ExecContext(r.Context(), `DELETE FROM notes`); err != nil {
-					slog.Error("清空笔记失败", "error", err)
-					model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-					return
-				}
-			} else {
-				for _, note := range body.Notes {
-					noteID := note.ID
-					if noteID == "" {
-						noteID = model.NewID()
-					}
-					updatedAt := note.UpdatedAt
-					if updatedAt == 0 {
-						updatedAt = now
-					}
+		// 待办/笔记（增量）：只 upsert body 提供的条目，空数组不清表，删除只走 deleted*Ids
+		for _, todo := range body.Todos {
+			todoID := todo.ID
+			if todoID == "" {
+				todoID = model.NewID()
+			}
+			createdAt := todo.CreatedAt
+			if createdAt == 0 {
+				createdAt = now
+			}
+			completed := 0
+			if todo.Completed {
+				completed = 1
+			}
 
-					if _, err := tx.ExecContext(r.Context(),
-						`INSERT INTO notes (id, title, content, updated_at) VALUES (?, ?, ?, ?)
-						 ON CONFLICT(id) DO UPDATE SET title = ?, content = ?, updated_at = ?`,
-						noteID, note.Title, note.Content, updatedAt, note.Title, note.Content, updatedAt); err != nil {
-						slog.Error("插入笔记失败", "error", err)
-						model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-						return
-					}
-				}
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO todos (id, text, completed, created_at) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET text = ?, completed = ?`,
+				todoID, todo.Text, completed, createdAt, todo.Text, completed); err != nil {
+				slog.Error("插入待办失败", "error", err)
+				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+				return
+			}
+		}
+
+		for _, note := range body.Notes {
+			noteID := note.ID
+			if noteID == "" {
+				noteID = model.NewID()
+			}
+			updatedAt := note.UpdatedAt
+			if updatedAt == 0 {
+				updatedAt = now
+			}
+
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO notes (id, title, content, updated_at) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET title = ?, content = ?, updated_at = ?`,
+				noteID, note.Title, note.Content, updatedAt, note.Title, note.Content, updatedAt); err != nil {
+				slog.Error("插入笔记失败", "error", err)
+				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+				return
 			}
 		}
 
@@ -451,8 +469,17 @@ func (h *Handler) PutData() http.HandlerFunc {
 			}
 		}
 
-		if len(body.PinnedLinks) > 0 {
-			valBytes, _ := json.Marshal(body.PinnedLinks)
+		if len(body.PinnedLinks) > 0 && string(body.PinnedLinks) != "null" {
+			var pinnedLinks []model.LinkItem
+			if err := json.Unmarshal(body.PinnedLinks, &pinnedLinks); err != nil {
+				model.RespondError(w, http.StatusBadRequest, "固定链接格式错误")
+				return
+			}
+			valBytes, err := json.Marshal(pinnedLinks)
+			if err != nil {
+				model.RespondError(w, http.StatusBadRequest, "固定链接格式错误")
+				return
+			}
 			if _, err := tx.ExecContext(r.Context(),
 				"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
 				"pinnedLinks", string(valBytes), string(valBytes)); err != nil {

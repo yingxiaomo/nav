@@ -17,6 +17,7 @@ export function useBackendCheck() {
   useEffect(() => {
     let cancelled = false;
     let failStreak = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const check = () =>
       fetch("/api/v1/health")
         .then(async (r) => {
@@ -28,6 +29,7 @@ export function useBackendCheck() {
             return false;
           }
         })
+        .catch(() => false)
         .then((available) => {
           if (cancelled) return;
           if (available) {
@@ -38,12 +40,9 @@ export function useBackendCheck() {
             // 带构建标记的 backend 包在宕机时保持 backend（fail-closed）
             failStreak++;
             if (failStreak >= 2) setBackendAvailable(false);
+            // 部署态未决期间不能保存：1.5 秒后快速复查，纯静态托管不必等 15 秒轮询
+            else if (useUIStore.getState().deployMode === "unknown") retry = setTimeout(check, 1500);
           }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          failStreak++;
-          if (failStreak >= 2) setBackendAvailable(false);
         });
 
     check();
@@ -51,6 +50,7 @@ export function useBackendCheck() {
     return () => {
       cancelled = true;
       clearInterval(timer);
+      clearTimeout(retry);
     };
   }, [setBackendAvailable]);
 }

@@ -6,6 +6,7 @@ import { req, API, LinkItem, Category, ConfirmState } from '../admin-tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { sanitizeUrl } from '@/lib/utils/url';
 import { Plus, Pencil, Trash2, Check, X, Link, ExternalLink } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function BookmarksTab({ showConfirm }: { showConfirm: (opts: Omit<ConfirmState, 'open'>) => void }) {
   const [bms, setBms] = useState<LinkItem[]>([]);
@@ -31,7 +32,8 @@ export default function BookmarksTab({ showConfirm }: { showConfirm: (opts: Omit
 
   const addBm = async () => {
     if (!newCat || !newTitle.trim() || !newUrl.trim()) return;
-    await req('POST', `${API}/bookmarks`, { categoryId: newCat, title: newTitle.trim(), url: newUrl.trim() });
+    const { ok, data } = await req<{ error?: string }>('POST', `${API}/bookmarks`, { categoryId: newCat, title: newTitle.trim(), url: newUrl.trim() });
+    if (!ok) { toast.error(data.error || '添加失败'); return; }
     setNewTitle(''); setNewUrl('');
     load();
   };
@@ -42,15 +44,18 @@ export default function BookmarksTab({ showConfirm }: { showConfirm: (opts: Omit
       description: '确定删除此书签？',
       variant: 'destructive',
       onConfirm: async () => {
-        await req('DELETE', `${API}/bookmarks/${id}`);
+        const { ok, data } = await req<{ error?: string }>('DELETE', `${API}/bookmarks/${id}`);
+        if (!ok) { toast.error(data.error || '删除失败'); return; }
         load();
       },
     });
   };
 
-  const saveBm = async (id: string) => {
+  const saveBm = async (b: LinkItem) => {
     if (!editTitle.trim() || !editUrl.trim()) return;
-    await req('PUT', `${API}/bookmarks/${id}`, { title: editTitle.trim(), url: editUrl.trim() });
+    // 后端按整行更新，未编辑的图标和描述要原样带回，否则会被清空
+    const { ok, data } = await req<{ error?: string }>('PUT', `${API}/bookmarks/${b.id}`, { title: editTitle.trim(), url: editUrl.trim(), icon: b.icon, description: b.description });
+    if (!ok) { toast.error(data.error || '保存失败'); return; }
     setEditing(null);
     load();
   };
@@ -82,7 +87,7 @@ export default function BookmarksTab({ showConfirm }: { showConfirm: (opts: Omit
                   <div className="flex gap-1.5 items-center">
                     <input value={editTitle} onChange={e => setEditTitle(e.target.value)} placeholder="标题" className="flex-1 h-8 px-2 rounded border border-input bg-background text-sm" />
                     <input value={editUrl} onChange={e => setEditUrl(e.target.value)} placeholder="https://..." className="flex-[2] h-8 px-2 rounded border border-input bg-background text-sm" />
-                    <Button variant="default" size="sm" onClick={() => saveBm(b.id)} aria-label="保存书签"><Check className="size-3.5" /></Button>
+                    <Button variant="default" size="sm" onClick={() => saveBm(b)} aria-label="保存书签"><Check className="size-3.5" /></Button>
                     <Button variant="outline" size="sm" onClick={() => setEditing(null)} aria-label="取消编辑"><X className="size-3.5" /></Button>
                   </div>
                 </TableCell>

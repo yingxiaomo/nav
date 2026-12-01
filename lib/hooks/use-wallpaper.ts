@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { DataSchema } from "../types/types";
 
-export function useWallpaper(initialWallpapers: string[], initialData: DataSchema) {
+export function useWallpaper(initialWallpapers: string[], data: DataSchema) {
   const getInitialWallpaper = useCallback((data: DataSchema): string => {
     if (data.settings.wallpaperType === 'local' && initialWallpapers.length > 0) {
       return initialWallpapers[Math.floor(Math.random() * initialWallpapers.length)];
@@ -14,7 +14,7 @@ export function useWallpaper(initialWallpapers: string[], initialData: DataSchem
     return "";
   }, [initialWallpapers]);
 
-  const [currentWallpaper, setCurrentWallpaper] = useState(() => getInitialWallpaper(initialData));
+  const [currentWallpaper, setCurrentWallpaper] = useState(() => getInitialWallpaper(data));
   const [imgLoaded, setImgLoaded] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
 
@@ -65,6 +65,17 @@ export function useWallpaper(initialWallpapers: string[], initialData: DataSchem
       setIsLoading(false);
     }
   }, [initialWallpapers, preloadWallpaper]);
+
+  // 首屏壁纸按默认数据挑选：数据加载完成或壁纸设置变化后重新应用一次。
+  // 只比较壁纸相关字段，local 模式不会因为其它数据变化反复随机换图
+  const { wallpaperType, wallpaper, wallpaperList } = data.settings;
+  const wallpaperKey = JSON.stringify([wallpaperType, wallpaper, wallpaperList]);
+  const appliedKeyRef = useRef(wallpaperKey);
+  useEffect(() => {
+    if (appliedKeyRef.current === wallpaperKey) return;
+    appliedKeyRef.current = wallpaperKey;
+    initWallpaper(data);
+  }, [wallpaperKey, data, initWallpaper]);
 
   const handleWallpaperChange = useCallback((newWallpaper: string) => {
     if (!newWallpaper) {

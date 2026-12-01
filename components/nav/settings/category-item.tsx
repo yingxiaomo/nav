@@ -124,6 +124,7 @@ const SortableCategoryItemComponent = ({
             {isEditing ? (
                 <Input
                     ref={inputRef}
+                    data-inline-edit
                     value={editTitle}
                     onChange={(e) => setEditTitle(e.target.value)}
                     onBlur={handleSave}

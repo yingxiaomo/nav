@@ -22,12 +22,13 @@ type BotConfig struct {
 
 // Bot TG 机器人实例
 type Bot struct {
-	cfg    BotConfig
-	client *http.Client
-	cmd    CommandHandler
-	offset int
-	mu     sync.Mutex
-	stopCh chan struct{}
+	cfg      BotConfig
+	client   *http.Client
+	cmd      CommandHandler
+	offset   int
+	username string // getMe 成功后缓存，用于识别群聊里的 /cmd@用户名
+	mu       sync.Mutex
+	stopCh   chan struct{}
 }
 
 // CommandHandler 处理 /command。chatID 用于回消息与白名单，
@@ -162,7 +163,8 @@ func (b *Bot) postAPI(method string, payload []byte) error {
 func (b *Bot) Start(handler CommandHandler) {
 	b.cmd = handler
 	slog.Info("TG 机器人已启动")
-	b.registerCommands()
+	// 注册命令菜单最长要等满 client 超时：Telegram 不可达时不能拖住 HTTP 服务启动
+	go b.registerCommands()
 	go b.pollLoop()
 }
 
@@ -180,10 +182,37 @@ func (b *Bot) registerCommands() {
 		{"command": "help", "description": "帮助"},
 	}
 	payload, _ := json.Marshal(map[string]any{"commands": cmds})
-	resp, err := b.client.Post(b.apiURL("setMyCommands"), "application/json", bytes.NewReader(payload))
-	if err == nil {
-		resp.Body.Close()
+	_ = b.postAPI("setMyCommands", payload) // 失败已由 postAPI 记录，命令菜单只影响客户端提示
+}
+
+// botUsername 返回本 Bot 的用户名（getMe 成功后缓存）。取不到时返回 ""，
+// 调用方据此忽略带 @ 后缀的命令（无法确认是发给自己的，走安全的一侧）。
+func (b *Bot) botUsername() string {
+	b.mu.Lock()
+	name := b.username
+	b.mu.Unlock()
+	if name != "" {
+		return name
 	}
+	resp, err := b.client.Get(b.apiURL("getMe"))
+	if err != nil {
+		slog.Warn("TG getMe 失败", "error", b.sanitizeErr(err))
+		return ""
+	}
+	defer resp.Body.Close()
+	var result struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || !result.OK {
+		return ""
+	}
+	b.mu.Lock()
+	b.username = result.Result.Username
+	b.mu.Unlock()
+	return result.Result.Username
 }
 
 func (b *Bot) Stop() {
@@ -205,6 +234,12 @@ func (b *Bot) isAuthorized(chatID string) bool {
 	return false
 }
 
+// 轮询失败后的指数退避区间
+const (
+	pollRetryMin = 3 * time.Second
+	pollRetryMax = time.Minute
+)
+
 func (b *Bot) pollLoop() {
 	// 并发上限是全局的：若在每轮 getUpdates 循环内创建，
 	// 长任务跨批次存活时总并发会持续超过上限（历史 bug）
@@ -212,6 +247,7 @@ func (b *Bot) pollLoop() {
 	// update 序号：在分发 goroutine 之前生成（保证与 Telegram 顺序一致），
 	// 用于 /ask 乱序防护——时间戳在并发 goroutine 里不可靠
 	updateSeq := uint64(0)
+	backoff := pollRetryMin
 	for {
 		select {
 		case <-b.stopCh:
@@ -221,10 +257,18 @@ func (b *Bot) pollLoop() {
 
 		updates, err := b.getUpdates()
 		if err != nil {
-			slog.Debug("TG poll error", "error", b.sanitizeErr(err))
-			time.Sleep(3 * time.Second)
+			// 用 Warn：Token 错误（401）、webhook 或另一实例在轮询（409）时 Bot 永久收不到消息，
+			// Debug 级在默认日志下看不到；指数退避，避免持续失败时刷屏
+			slog.Warn("TG 轮询失败", "error", b.sanitizeErr(err), "retry_in", backoff)
+			select {
+			case <-b.stopCh:
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, pollRetryMax)
 			continue
 		}
+		backoff = pollRetryMin
 
 		for _, u := range updates {
 			b.mu.Lock()
@@ -294,6 +338,16 @@ func (b *Bot) processUpdate(u tgUpdate, seq uint64) {
 	parts := strings.Fields(text)
 	cmd := parts[0]
 	args := parts[1:]
+
+	// 群里点命令菜单会发 /cmd@BotName：必须在下面的私聊限制之前剥掉后缀，
+	// 否则受限命令带上后缀即可绕过限制；后缀指向其它 Bot 时不处理
+	if at := strings.IndexByte(cmd, '@'); at >= 0 {
+		name := b.botUsername()
+		if name == "" || !strings.EqualFold(cmd[at+1:], name) {
+			return
+		}
+		cmd = cmd[:at]
+	}
 
 	if isGroup {
 		switch cmd {
@@ -391,14 +445,16 @@ func (b *Bot) getUpdates() ([]tgUpdate, error) {
 	defer resp.Body.Close()
 
 	var result struct {
-		OK      bool       `json:"ok"`
-		Updates []tgUpdate `json:"result"`
+		OK          bool       `json:"ok"`
+		Updates     []tgUpdate `json:"result"`
+		ErrorCode   int        `json:"error_code"`
+		Description string     `json:"description"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("telegram 响应解析失败（HTTP %d）: %w", resp.StatusCode, err)
 	}
 	if !result.OK {
-		return nil, fmt.Errorf("telegram API error")
+		return nil, fmt.Errorf("telegram api %d: %s", result.ErrorCode, result.Description)
 	}
 	return result.Updates, nil
 }

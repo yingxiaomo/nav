@@ -81,7 +81,7 @@ services:
     restart: unless-stopped
 ```
 
-打开 **http://localhost:8642** 设置管理员密码，管理后台在 **/admin**。
+打开 **http://localhost:8642** 设置管理员密码，管理后台在 **/admin**。首次初始化只在服务启动后 15 分钟内开放（防止同网段的人抢先注册管理员），超时请重启容器后再设置。
 
 ## 🌐 静态托管部署（纯前端，无需后端）
 
@@ -109,9 +109,11 @@ npm run build     # 产出静态站点到 out/ 目录
 ### GitHub Pages
 
 ```bash
-npm run build
-npx gh-pages -d out          # 或手动把 out/ 推到 gh-pages 分支
+NEXT_PUBLIC_BASE_PATH=/nav npm run build
+npx gh-pages -d out --nojekyll   # 或手动把 out/ 推到 gh-pages 分支（连同 .nojekyll）
 ```
+
+`NEXT_PUBLIC_BASE_PATH` 应设置为仓库名对应的项目路径（本仓库为 `/nav`）；使用自定义域名根路径部署时留空。`--nojekyll` 不能省：gh-pages 默认不推送点文件，缺少 `.nojekyll` 时 GitHub Pages 会按 Jekyll 构建并丢弃 `_next/` 目录，页面没有样式和脚本。
 
 在仓库 **Settings → Pages** 里将来源设为 `gh-pages` 分支即可。
 

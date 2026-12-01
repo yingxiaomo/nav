@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
-import { req, API } from '../admin-tabs';
+import { req, API, ConfirmState } from '../admin-tabs';
 import { request } from '@/lib/utils/api';
 import { ImageIcon, Trash2, Upload, Loader2, RefreshCw, ExternalLink, Copy, Check } from 'lucide-react';
 import { toast } from 'sonner';
@@ -13,7 +13,7 @@ interface UploadFile {
   mtime: number;
 }
 
-export default function GalleryTab() {
+export default function GalleryTab({ showConfirm }: { showConfirm: (opts: Omit<ConfirmState, 'open'>) => void }) {
   const [files, setFiles] = useState<UploadFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -51,10 +51,17 @@ export default function GalleryTab() {
     if (fileRef.current) fileRef.current.value = '';
   };
 
-  const handleDelete = async (name: string) => {
-    const { ok } = await req('DELETE', `${API}/admin/uploads/${encodeURIComponent(name)}`);
-    if (ok) { toast.success('已删除'); load(); }
-    else { toast.error('删除失败'); }
+  const handleDelete = (name: string) => {
+    showConfirm({
+      title: '删除图片',
+      description: `确定删除图片 ${name}？此操作不可恢复`,
+      variant: 'destructive',
+      onConfirm: async () => {
+        const { ok, data } = await req<{ error?: string }>('DELETE', `${API}/admin/uploads/${encodeURIComponent(name)}`);
+        if (ok) { toast.success('已删除'); load(); }
+        else { toast.error(data.error || '删除失败'); }
+      },
+    });
   };
 
   const copyUrl = (name: string) => {
@@ -103,7 +110,7 @@ export default function GalleryTab() {
                   <Button variant="outline" size="sm" className="bg-white/90 hover:bg-white" onClick={() => copyUrl(f.name)}>
                     {copied === f.name ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                   </Button>
-                  <Button variant="destructive" size="sm" onClick={() => handleDelete(f.name)}>
+                  <Button variant="destructive" size="sm" onClick={() => handleDelete(f.name)} aria-label="删除图片">
                     <Trash2 className="size-3.5" />
                   </Button>
                   <a href={`/uploads/${f.name}`} target="_blank" className="inline-flex items-center justify-center h-8 w-8 rounded-md bg-white/90 hover:bg-white text-foreground">

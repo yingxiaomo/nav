@@ -40,6 +40,8 @@ func Migrate(database *sql.DB) error {
 		{"v3-check_history", migrateV3},
 		{"v4-SSH凭证", migrateV4},
 		{"v5-用户表", migrateV5},
+		{"v6-清理NULL图标", migrateV6},
+		{"v7-书签子树分类对齐", migrateV7},
 	}
 	for i, m := range migrations {
 		if err := m.fn(database); err != nil {
@@ -129,6 +131,37 @@ func migrateV5(database *sql.DB) error {
 			created_at INTEGER NOT NULL
 		)`,
 	)
+	return err
+}
+
+// migrateV6 旧版 Node 后端把缺省图标写成 NULL，Go 侧按 string 扫描会让整个列表查询失败。
+func migrateV6(database *sql.DB) error {
+	for _, table := range []string{"categories", "bookmarks"} {
+		if _, err := database.ExecContext(context.Background(),
+			`UPDATE `+table+` SET icon = '' WHERE icon IS NULL`); err != nil {
+			return fmt.Errorf("清理 %s.icon 失败: %w", table, err)
+		}
+	}
+	return nil
+}
+
+func migrateV7(database *sql.DB) error {
+	return AlignBookmarkCategories(context.Background(), database)
+}
+
+// AlignBookmarkCategories 把每个书签的 category_id 对齐到其所在树的根节点。
+// 旧版修改文件夹分类时只改了文件夹本身：子树留在原分类，GetData 按分类重建树时
+// 看不到它们，下次整体保存删除父项所在分类的书签时又被级联删除。
+func AlignBookmarkCategories(ctx context.Context, ex interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	_, err := ex.ExecContext(ctx, `WITH RECURSIVE tree(id, cat) AS (
+		SELECT id, category_id FROM bookmarks WHERE parent_id IS NULL
+		UNION ALL
+		SELECT b.id, tree.cat FROM bookmarks b JOIN tree ON b.parent_id = tree.id
+	)
+	UPDATE bookmarks SET category_id = tree.cat FROM tree
+	WHERE bookmarks.id = tree.id AND bookmarks.category_id != tree.cat`)
 	return err
 }
 

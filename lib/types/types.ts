@@ -6,6 +6,7 @@
   description?: string;
   type?: 'link' | 'folder';
   children?: LinkItem[];
+  order?: number;
   updatedAt?: number;
 }
 
@@ -14,6 +15,7 @@ export interface Category {
   title: string;
   icon?: string; 
   links: LinkItem[];
+  order?: number;
   updatedAt?: number;
 }
 

@@ -1,9 +1,22 @@
 'use client';
 
-import { useCallback } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { STORAGE_CONFIG_KEY, createAdapter, type StorageConfig, type StorageAdapter } from '../adapters/storage';
 import { GITHUB_CONFIG_KEY } from '../adapters/github';
-import { isPrivateHost } from '../utils/common';
+import { useUIStore } from '../stores';
+
+const CONFIG_CHANGED = 'nav-storage-config-changed';
+const subscribeConfig = (notify: () => void) => {
+  window.addEventListener('storage', notify);
+  window.addEventListener(CONFIG_CHANGED, notify);
+  return () => {
+    window.removeEventListener('storage', notify);
+    window.removeEventListener(CONFIG_CHANGED, notify);
+  };
+};
+const configSnapshot = () => JSON.stringify([
+  localStorage.getItem(STORAGE_CONFIG_KEY), localStorage.getItem(GITHUB_CONFIG_KEY),
+]);
 
 /**
  * 从 localStorage 读取存储配置，支持旧版配置自动迁移
@@ -44,7 +57,9 @@ export function useStorageConfig() {
             rawConfig.apiServer = oldSettings;
           }
           delete rawConfig.settings;
-          localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(rawConfig));
+          const migrated = JSON.stringify(rawConfig);
+          localStorage.setItem(STORAGE_CONFIG_KEY, localStorage.getItem(STORAGE_CONFIG_KEY)?.startsWith('__b64__')
+            ? '__b64__' + btoa(migrated) : migrated);
         }
 
         return rawConfig as StorageConfig;
@@ -66,12 +81,9 @@ export function useStorageConfig() {
       }
     }
 
-    // 同源/内网环境自动启用 API Server（无需手动配置）
-    if (typeof window !== 'undefined') {
-      const hostname = window.location.hostname;
-      if (isPrivateHost(hostname)) {
-        return { type: 'api-server', apiServer: { baseUrl: '', token: '' } };
-      }
+    // 只有探测到后端才默认启用同源 API；初始 backendAvailable=true 不是证据。
+    if (useUIStore.getState().deployMode === 'backend') {
+      return { type: 'api-server', apiServer: { baseUrl: '', token: '' } };
     }
 
     return null;
@@ -82,5 +94,14 @@ export function useStorageConfig() {
     return createAdapter(config);
   }, []);
 
-  return { getEffectiveConfig, getAdapter };
+  const deployMode = useUIStore(s => s.deployMode);
+  const storedConfig = useSyncExternalStore(subscribeConfig, configSnapshot, () => '');
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- deployMode/storedConfig 变化时须重新读取 localStorage 与 store
+  const config = useMemo(() => getEffectiveConfig(), [getEffectiveConfig, deployMode, storedConfig]);
+  const setConfig = useCallback((next: StorageConfig) => {
+    localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(next));
+    window.dispatchEvent(new Event(CONFIG_CHANGED));
+  }, []);
+
+  return { config, setConfig, getEffectiveConfig, getAdapter };
 }

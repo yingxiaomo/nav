@@ -41,7 +41,7 @@ export default function SettingsTab() {
   useEffect(() => {
     if (!botLoaded) {
       req('GET', `${API}/settings/bot_config`).then(({ ok, data }) => {
-        if (ok && data?.value) { try { const v = JSON.parse(data.value as string); setBotToken(v.token || ''); setBotChatId(v.chat_id || ''); } catch {} }
+        if (ok && data?.value) { try { const v = JSON.parse(data.value as string); setBotToken(v.token || ''); setBotChatId(v.chat_id || ''); setBotProxy(v.proxy_url || ''); } catch {} }
         setBotLoaded(true);
       });
     }
@@ -117,10 +117,10 @@ export default function SettingsTab() {
       {/* ── Telegram Bot ── */}
       <section className="border-t border-border/40 pt-4">
         <h3 className="flex items-center gap-1.5 text-sm font-semibold mb-1"><MessageCircle className="size-4 shrink-0" /><span>Telegram Bot</span></h3>
-        <p className="text-[11px] text-muted-foreground mb-3">配置 Bot Token 后可通过 TG 命令控制服务器</p>
+        <p className="text-[11px] text-muted-foreground mb-3">配置 Bot Token 和 Chat ID 白名单后可通过 TG 命令控制服务器；白名单为空时 Bot 忽略所有命令</p>
         <div className="space-y-2 max-w-sm">
           <input value={botToken} onChange={e => setBotToken(e.target.value)} placeholder="Bot Token（例如 123456:ABC-DEF）" className={inputCls} />
-          <input value={botChatId} onChange={e => setBotChatId(e.target.value)} placeholder="Chat ID（可选，用于主动推送）" className={inputCls} />
+          <input value={botChatId} onChange={e => setBotChatId(e.target.value)} placeholder="Chat ID 白名单（必填，多个数字 ID 用英文逗号分隔）" className={inputCls} />
           <input value={botProxy} onChange={e => setBotProxy(e.target.value)} placeholder="代理地址（可选，如 http://192.168.0.1:7890）" className={inputCls} />
           <Button variant="outline" size="sm" onClick={saveBot} disabled={botBusy}>{botBusy ? <Loader2 className="size-3.5 animate-spin" /> : null} 保存 Bot 配置</Button>
           {botMsg && <span className="text-xs text-muted-foreground ml-2">{botMsg}</span>}

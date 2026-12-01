@@ -14,17 +14,13 @@ export class GistAdapter implements StorageAdapter {
 
   async load(): Promise<DataSchema | null> {
     const { token, gistId, filename } = this.config;
-    if (!token || !gistId) return null;
-    try {
-      const octokit = new Octokit({ auth: token });
-      const response = await octokit.gists.get({ gist_id: gistId });
-      const file = response.data.files?.[filename || Object.keys(response.data.files || {})[0]];
-      if (file && file.content) return JSON.parse(file.content) as DataSchema;
-      return null;
-    } catch (error) {
-      console.warn("Gist load error:", error);
-      return null;
-    }
+    if (!token || !gistId) throw new Error("Gist 配置不完整");
+    // gist 本身取不到（不存在/无权限/网络）是失败，直接抛出；gist 里还没有该文件才算没有数据
+    const octokit = new Octokit({ auth: token });
+    const response = await octokit.gists.get({ gist_id: gistId });
+    const file = response.data.files?.[filename || Object.keys(response.data.files || {})[0]];
+    if (file && file.content) return JSON.parse(file.content) as DataSchema;
+    return null;
   }
 
   async save(data: DataSchema): Promise<boolean> {

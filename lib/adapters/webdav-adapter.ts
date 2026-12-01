@@ -19,22 +19,14 @@ export class WebDavAdapter implements StorageAdapter {
   }
 
   async load(): Promise<DataSchema | null> {
-    if (!this.config.url) return null;
-    try {
-      if (await this.client.exists(this.config.path) === false) return null;
-      const content = await this.client.getFileContents(this.config.path, { format: "text" });
-      if (typeof content === 'string') {
-        try { return JSON.parse(content) as DataSchema; }
-        catch {
-          console.warn("WebDAV 文件内容不是有效的 JSON 格式，请确保文件为 .json 格式");
-          return null;
-        }
-      }
-      return null;
-    } catch (error) {
-      console.warn("WebDAV load error:", error);
-      return null;
-    }
+    if (!this.config.url) throw new Error("WebDAV 配置不完整");
+    // 文件不存在才算没有数据（保存时会创建）；连接失败或内容不是 JSON 都要抛出，避免被覆盖
+    if (await this.client.exists(this.config.path) === false) return null;
+    const content = await this.client.getFileContents(this.config.path, { format: "text" });
+    if (typeof content !== 'string') throw new Error("WebDAV 返回的不是文本内容");
+    if (!content) return null;
+    try { return JSON.parse(content) as DataSchema; }
+    catch { throw new Error("WebDAV 文件内容不是有效的 JSON 格式，请确保文件为 .json 格式"); }
   }
 
   async save(data: DataSchema): Promise<boolean> {

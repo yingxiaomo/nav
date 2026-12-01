@@ -37,14 +37,15 @@ const [saving, setSaving] = useState(false);
     if (!name.trim()) return;
     setSaving(true);
     const isDocker = target.id.startsWith('docker:');
+    // 添加与编辑巡检目标提交同一组字段，添加时不能丢掉表单里的 MAC / SSH 凭据
+    const checkBody = { name: name.trim(), url: url.trim() || undefined, icon: icon || undefined, mac: mac.trim() || undefined, sshUser: sshUser.trim() || undefined, sshPass: sshPass.trim() || undefined };
     try {
       let ok = false;
       if (!target.id) {
         // 添加模式
         if (!url.trim()) { setSaving(false); return; }
         ok = await apiWrite(baseUrl, '/api/v1/admin/monitor/checks', {
-          method: 'POST', headers: authHeaders,
-          body: { name: name.trim(), url: url.trim(), icon: icon || undefined },
+          method: 'POST', headers: authHeaders, body: checkBody,
         });
       } else if (isDocker) {
         // 编辑模式（Docker 容器）— 存备注名、图标、自定义地址
@@ -56,8 +57,7 @@ const [saving, setSaving] = useState(false);
       } else {
         // 编辑模式（内网巡检）
         ok = await apiWrite(baseUrl, `/api/v1/admin/monitor/checks/${target.id}`, {
-          method: 'PUT', headers: authHeaders,
-          body: { name: name.trim(), url: url.trim() || undefined, icon: icon || undefined, mac: mac.trim() || undefined, sshUser: sshUser.trim() || undefined, sshPass: sshPass.trim() || undefined },
+          method: 'PUT', headers: authHeaders, body: checkBody,
         });
       }
       if (!ok) { toast.error('保存失败，请确认登录状态'); setSaving(false); return; }

@@ -17,21 +17,14 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }
 
   async load(): Promise<DataSchema | null> {
-    if (!this.config.token || !this.config.fileId) return null;
-    try {
-      const response = await fetch(`https://www.googleapis.com/drive/v3/files/${this.config.fileId}?alt=media`, {
-        headers: { Authorization: `Bearer ${this.config.token}` },
-      });
-      if (!response.ok) {
-        if (response.status === 404) return null;
-        throw new Error(`Google Drive 下载失败: ${response.statusText}`);
-      }
-      const content = await response.text();
-      return JSON.parse(content) as DataSchema;
-    } catch (error) {
-      console.warn("Google Drive load error:", error);
-      return null;
-    }
+    if (!this.config.token || !this.config.fileId) throw new Error("Google Drive 配置不完整");
+    const response = await fetch(`https://www.googleapis.com/drive/v3/files/${this.config.fileId}?alt=media`, {
+      headers: { Authorization: `Bearer ${this.config.token}` },
+    });
+    // 保存只能按 fileId 覆盖已有文件、不能新建，所以 404 也是配置错误，不能当成"没有数据"
+    if (!response.ok) throw new Error(`Google Drive 下载失败: ${response.status} ${response.statusText}`);
+    const content = await response.text();
+    return content ? JSON.parse(content) as DataSchema : null;
   }
 
   async save(data: DataSchema): Promise<boolean> {

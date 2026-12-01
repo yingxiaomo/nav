@@ -44,6 +44,24 @@ func (h *Handler) TestNotify() http.HandlerFunc {
 	}
 }
 
+// reloadNotifier 按刚保存的 monitor_notify 重建告警发送器，未启用或配置无法解析时停用。
+// 发送器原先只在启动时创建，改完通知配置要重启才生效，而"发送测试"读的是当前配置，测试能过却收不到告警。
+func (h *Handler) reloadNotifier(raw string) {
+	if h.HealthChecker == nil {
+		return
+	}
+	var n service.Notifier // 停用时必须传 nil 接口，不能是 nil 的 *notify.Sender
+	var cfg notify.Config
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		if raw != "" {
+			slog.Warn("监控通知配置格式错误，已停用通知", "error", err)
+		}
+	} else if cfg.Enabled {
+		n = notify.NewSender(cfg)
+	}
+	h.HealthChecker.SetNotifier(n)
+}
+
 // ListChecks handles GET /api/v1/admin/monitor/checks.
 func (h *Handler) ListChecks() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

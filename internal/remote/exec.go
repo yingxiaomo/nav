@@ -2,6 +2,7 @@ package remote
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -28,7 +29,55 @@ func (e *SSHExec) hostKeyCallback() ssh.HostKeyCallback {
 	return ssh.InsecureIgnoreHostKey()
 }
 
+// DialSSH bounds TCP dial, key exchange and authentication with the same deadline.
+func DialSSH(ctx context.Context, addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	if config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, config.Timeout)
+		defer cancel()
+	}
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := raw.SetDeadline(deadline); err != nil {
+			raw.Close()
+			return nil, err
+		}
+	}
+	conn, chans, reqs, err := ssh.NewClientConn(raw, addr, config)
+	if err != nil {
+		raw.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	return ssh.NewClient(conn, chans, reqs), nil
+}
+
 func (e *SSHExec) ExecSSH(host, username, password, cmd string) (string, error) {
+	return e.ExecSSHContext(context.Background(), host, username, password, cmd)
+}
+
+func (e *SSHExec) ExecSSHContext(ctx context.Context, host, username, password, cmd string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return e.execSSH(ctx, host, username, password, cmd)
+}
+
+func (e *SSHExec) execSSH(ctx context.Context, host, username, password, cmd string) (string, error) {
 	// host 可能是 "192.168.0.10" 或 "192.168.0.10:22"
 	addr := host
 	if _, _, err := net.SplitHostPort(host); err != nil {
@@ -52,39 +101,33 @@ func (e *SSHExec) ExecSSH(host, username, password, cmd string) (string, error) 
 		Timeout:         10 * time.Second,
 	}
 
-	conn, err := ssh.Dial("tcp", addr, config)
+	conn, err := DialSSH(ctx, addr, config)
 	if err != nil {
 		return "", fmt.Errorf("SSH 连接失败: %w", err)
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	session, err := conn.NewSession()
 	if err != nil {
 		return "", fmt.Errorf("SSH 会话创建失败: %w", err)
 	}
-	defer session.Close()
 
 	stdout := newLimitedBuffer()
 	stderr := newLimitedBuffer()
 	session.Stdout = stdout
 	session.Stderr = stderr
 
-	// 命令级超时：一条 sleep 999999 之类的命令不应把 HTTP 请求或 TG pollLoop 永久挂住。
-	// Close 会使 Run 立即失败，goroutine 经带缓冲 channel 退出，不会泄漏。
-	done := make(chan error, 1)
-	go func() { done <- session.Run(cmd) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			errMsg := strings.TrimSpace(stderr.String())
-			if errMsg != "" {
-				return "", fmt.Errorf("命令执行失败: %s", errMsg)
-			}
-			return "", fmt.Errorf("命令执行失败: %w", err)
+	// 取消时关闭 TCP，使建会话、exec 请求和输出拷贝都能退出；Run 返回后才读缓冲。
+	if err := session.Run(cmd); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("命令执行已中断: %w", ctx.Err())
 		}
-	case <-time.After(30 * time.Second):
-		_ = session.Close()
-		return "", fmt.Errorf("命令执行超时（30 秒），已中断")
+		if errMsg := strings.TrimSpace(stderr.String()); errMsg != "" {
+			return "", fmt.Errorf("命令执行失败: %s", errMsg)
+		}
+		return "", fmt.Errorf("命令执行失败: %w", err)
 	}
 
 	out := strings.TrimSpace(stdout.String())

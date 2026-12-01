@@ -37,14 +37,15 @@ type NoteInput struct {
 }
 
 type MonitorTargetInput struct {
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Icon      string `json:"icon,omitempty"`
-	MAC       string `json:"mac,omitempty"`
-	Timeout   int    `json:"timeout,omitempty"`
-	SSHUser   string `json:"sshUser,omitempty"`
-	SSHPass   string `json:"sshPass,omitempty"`
-	CheckType string `json:"checkType,omitempty"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	Icon string `json:"icon,omitempty"`
+	MAC  string `json:"mac,omitempty"`
+	// Timeout/CheckType 用指针区分"请求没带该字段"：编辑弹窗不发这两项，更新时要保留旧值
+	Timeout   *int    `json:"timeout,omitempty"`
+	SSHUser   string  `json:"sshUser,omitempty"`
+	SSHPass   string  `json:"sshPass,omitempty"`
+	CheckType *string `json:"checkType,omitempty"`
 }
 
 // ===== 数据库模型类型 =====
@@ -173,7 +174,8 @@ type DockerMetadata struct {
 	Icon  string `json:"icon,omitempty"`
 	Label string `json:"label,omitempty"`
 	URL   string `json:"url,omitempty"`
-	Order int    `json:"order,omitempty"`
+	// 不能 omitempty：排第一的容器 order=0 会被吞掉，前端按缺省 999 排到最后
+	Order int `json:"order"`
 }
 
 // ===== 系统信息类型 =====

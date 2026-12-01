@@ -33,15 +33,20 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
     if (!file) return;
     showConfirm({
       title: '导入站点数据',
-      description: '导入将覆盖现有数据和监控以外的配置，确定？',
+      description: '导入内容将与现有数据合并：同 ID 的条目和文件中包含的设置会被覆盖，其余数据保留，不影响监控目标和管理员配置。确定？',
       variant: 'destructive',
       confirmText: '导入',
       onConfirm: async () => {
         setImporting(true); setImportMsg('');
-        const text = await file.text();
-        const { ok, data } = await req('PUT', `${API}/data`, JSON.parse(text));
-        setImportMsg(ok ? '✅ 已恢复' : `❌ ${(data as { error?: string }).error || '导入失败'}`);
-        setImporting(false);
+        try {
+          const text = await file.text();
+          const { ok, data } = await req('PUT', `${API}/data`, JSON.parse(text));
+          setImportMsg(ok ? '✅ 已恢复' : `❌ ${(data as { error?: string }).error || '导入失败'}`);
+        } catch {
+          setImportMsg('❌ 文件不是有效的 JSON');
+        } finally {
+          setImporting(false);
+        }
       },
     });
   };
@@ -52,12 +57,21 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
       description: '确定清空全部站点数据？此操作不可恢复！',
       variant: 'destructive',
       confirmText: '清空数据',
-      onConfirm: () => {
-        const empty = { settings: { title: 'Clean Nav', wallpaper: '', wallpaperType: 'local', wallpaperList: [], blurLevel: 'medium' }, categories: [], todos: [], notes: [] };
-        (async () => {
-          await req('PUT', `${API}/data`, empty);
-          toast.success('站点数据已清空');
-        })();
+      onConfirm: async () => {
+        // PUT /data 是增量合并，空数组不会清表；先取当前全部 ID 再显式删除（书签随分类级联删除）
+        type Ids = { id: string }[] | undefined;
+        const cur = await req<{ error?: string; categories?: Ids; todos?: Ids; notes?: Ids }>('GET', `${API}/data`);
+        if (!cur.ok) { toast.error(cur.data.error || '读取站点数据失败'); return; }
+        const ids = (list: Ids) => (list ?? []).map(x => x.id);
+        const { ok, data } = await req<{ error?: string }>('PUT', `${API}/data`, {
+          settings: { title: 'Clean Nav', wallpaper: '', wallpaperType: 'local', wallpaperList: [], blurLevel: 'medium' },
+          pinnedLinks: [],
+          deletedCategoryIds: ids(cur.data.categories),
+          deletedTodoIds: ids(cur.data.todos),
+          deletedNoteIds: ids(cur.data.notes),
+        });
+        if (ok) toast.success('站点数据已清空');
+        else toast.error(data.error || '清空失败');
       },
     });
   };
@@ -83,15 +97,20 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
       confirmText: '恢复',
       onConfirm: async () => {
         setSvrImporting(true); setSvrMsg('');
-        const text = await file.text();
-        const { ok, data } = await req('POST', `${API}/admin/backup`, JSON.parse(text));
-        if (ok) {
-          const warn = (data as { warning?: string }).warning;
-          setSvrMsg(warn ? `✅ 已恢复（注意: ${warn}）` : '✅ 已恢复（管理员密码等内部密钥已保留）');
-        } else {
-          setSvrMsg(`❌ ${(data as { error?: string }).error || '恢复失败'}`);
+        try {
+          const text = await file.text();
+          const { ok, data } = await req('POST', `${API}/admin/backup`, JSON.parse(text));
+          if (ok) {
+            const warn = (data as { warning?: string }).warning;
+            setSvrMsg(warn ? `✅ 已恢复（注意: ${warn}）` : '✅ 已恢复（管理员密码等内部密钥已保留）');
+          } else {
+            setSvrMsg(`❌ ${(data as { error?: string }).error || '恢复失败'}`);
+          }
+        } catch {
+          setSvrMsg('❌ 文件不是有效的 JSON');
+        } finally {
+          setSvrImporting(false);
         }
-        setSvrImporting(false);
       },
     });
   };

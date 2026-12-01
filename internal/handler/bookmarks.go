@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -84,6 +85,7 @@ func (h *Handler) UpdateBookmark() http.HandlerFunc {
 			}
 			existing.CategoryID = input.CategoryID
 		}
+
 		// 直接使用输入值更新（允许清空字段）
 		title := input.Title
 		url := input.URL
@@ -97,6 +99,9 @@ func (h *Handler) UpdateBookmark() http.HandlerFunc {
 			// 保留层级/文件夹属性，避免编辑时把文件夹降级或把嵌套书签移到根
 			ParentID: existing.ParentID, IsFolder: existing.IsFolder == 1,
 		}); err != nil {
+			if errors.Is(err, queries.ErrBookmarkHasChildren) {
+				return nil, "包含子项的文件夹不能直接更改分类", false
+			}
 			return nil, "服务器内部错误", false
 		}
 

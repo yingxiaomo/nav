@@ -1,9 +1,9 @@
 'use client';
 
 import { useMemo } from 'react';
-import { STORAGE_CONFIG_KEY } from '@/lib/adapters/storage';
 import { isPrivateHost } from '@/lib/utils';
 import { useUIStore } from '@/lib/stores';
+import { useStorageConfig } from './use-storage-config';
 
 export interface MonitorConfig {
   baseUrl: string | null;
@@ -11,67 +11,30 @@ export interface MonitorConfig {
   isActive: boolean;
 }
 
-/**
- * 从 localStorage 中读取存储配置，
- * 仅当存储类型为 api-server 且地址是内网/私有地址时返回有效配置。
- * 否则返回 isActive: false，监控组件据此决定是否渲染。
- *
- * 同源/内网环境无需手动配置存储，自动启用。
- * 静态部署时（后端不可用）自动禁用所有后端功能。
- */
+/** 显式配置优先；默认同源后端必须经过 deployMode 确认。 */
 export function useMonitorConfig(): MonitorConfig {
-  const backendAvailable = useUIStore(s => s.backendAvailable);
+  const deployMode = useUIStore(s => s.deployMode);
+  const { config } = useStorageConfig();
 
   return useMemo(() => {
-    // 尝试从 localStorage 解析存储配置
-    let config: { type?: string; apiServer?: { baseUrl?: string; token?: string } } | null = null;
+    const inactive: MonitorConfig = { baseUrl: null, authHeaders: {}, isActive: false };
+    if (config?.type !== 'api-server') return inactive;
+    const authHeaders: Record<string, string> = {};
+    if (config.apiServer?.token) {
+      authHeaders.Authorization = `Bearer ${config.apiServer.token}`;
+    }
+    const configuredUrl = config.apiServer?.baseUrl?.trim();
+    if (!configuredUrl) {
+      return deployMode === 'backend'
+        ? { baseUrl: window.location.origin, authHeaders, isActive: true }
+        : inactive;
+    }
+    const baseUrl = (/^https?:\/\//i.test(configuredUrl) ? configuredUrl : `http://${configuredUrl}`).replace(/\/+$/, '');
     try {
-      const raw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_CONFIG_KEY) : null;
-      if (raw) {
-        config = JSON.parse(raw);
-      }
+      if (!isPrivateHost(new URL(baseUrl).hostname)) return inactive;
     } catch {
-      // localStorage 数据损坏或旧版加密格式，忽略后走自动检测
+      return inactive;
     }
-
-    // 有 API-Server 配置 → 按配置连后端
-    if (config?.type === 'api-server') {
-      const authHeaders: Record<string, string> = {};
-      if (config.apiServer?.token) {
-        authHeaders['Authorization'] = `Bearer ${config.apiServer.token}`;
-      }
-
-      // baseUrl 为空 → 同源模式
-      if (!config.apiServer?.baseUrl) {
-        if (!backendAvailable) {
-          return { baseUrl: null, authHeaders: {}, isActive: false };
-        }
-        const origin = typeof window !== 'undefined' ? window.location.origin : '';
-        return { baseUrl: origin, authHeaders, isActive: true };
-      }
-
-      const baseUrl = config.apiServer.baseUrl.replace(/\/+$/, '');
-      try {
-        if (!isPrivateHost(new URL(baseUrl).hostname)) {
-          return { baseUrl: null, authHeaders: {}, isActive: false };
-        }
-      } catch {
-        return { baseUrl: null, authHeaders: {}, isActive: false };
-      }
-
-      return { baseUrl, authHeaders, isActive: true };
-    }
-
-    // 无配置 / 配置损坏 / 非 API-Server → 同源/内网环境自动检测
-    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-    if (hostname && isPrivateHost(hostname)) {
-      if (!backendAvailable) {
-        return { baseUrl: null, authHeaders: {}, isActive: false };
-      }
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      return { baseUrl: origin, authHeaders: {}, isActive: true };
-    }
-
-    return { baseUrl: null, authHeaders: {}, isActive: false };
-  }, [backendAvailable]);
+    return { baseUrl, authHeaders, isActive: true };
+  }, [config, deployMode]);
 }

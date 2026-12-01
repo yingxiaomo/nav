@@ -5,6 +5,8 @@ export interface ExecutionContext {
   setGroups: (groups: { label: string; items: GroupItem[] }[]) => void;
   setLoading: (loading: boolean) => void;
   closePalette: () => void;
+  /** 面板关闭时中止；长连接请求（如日志流）必须监听，否则连接会一直挂着 */
+  signal?: AbortSignal;
 }
 
 export interface DeviceAlias {
@@ -24,6 +26,10 @@ export interface GroupItem {
   action?: string;
   dockerName?: string;
   alias?: DeviceAlias;
+  /** 选中时直接以这些参数执行 prefix 对应的命令 */
+  args?: string[];
+  /** 多行内容（AI 回答、日志）按原样换行显示，不截断成单行 */
+  multiline?: boolean;
 }
 
 export interface CommandDef {

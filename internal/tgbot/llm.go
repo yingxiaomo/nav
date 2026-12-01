@@ -69,27 +69,30 @@ type chatResponse struct {
 	} `json:"choices"`
 }
 
-// CallLLM 单次 AI 调用（无上下文，供 handleOrganize 使用）
+// CallLLM 单次问答（无上下文，供网页端快速问答使用）
 func CallLLM(cfg LLMConfig, prompt string) (string, error) {
-	return CallLLMWithSystem(cfg, "你是一个智能助手，理解并返回 JSON 格式数据。", prompt)
+	return CallLLMWithSystem(cfg, "你是 Nav 导航面板内置的智能助手，用简洁的中文回答用户问题。", prompt)
 }
 
 // CallLLMWithSystem 单次调用，system 参数承载安全策略/角色规则。
 // 安全规则必须走 system message 与用户内容分层：拼进 user message 时，
 // 状态快照/用户问题/容器名里的注入文本与安全规则处于同一指令层级。
 func CallLLMWithSystem(cfg LLMConfig, system, prompt string) (string, error) {
+	return chatOnce(cfg, system, prompt, 1000)
+}
+
+// chatOnce 单次 chat/completions 调用；maxTokens 由调用方按预期输出规模决定
+func chatOnce(cfg LLMConfig, system, prompt string, maxTokens int) (string, error) {
 	if cfg.APIKey == "" {
 		return "", fmt.Errorf("AI 未配置")
 	}
-	if cfg.Model == "" {
-		cfg.Model = defaultLLMConfig.Model
-	}
+	cfg = cfg.withDefaults()
 	baseURL := strings.TrimRight(cfg.BaseURL, "/")
 	msgs := []chatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: prompt},
 	}
-	body := chatRequest{Model: cfg.Model, Messages: msgs, MaxTokens: 1000}
+	body := chatRequest{Model: cfg.Model, Messages: msgs, MaxTokens: maxTokens}
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequest("POST", baseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
@@ -118,9 +121,7 @@ func callLLM(cfg LLMConfig, uid, text string) string {
 	if cfg.APIKey == "" {
 		return "AI 未配置"
 	}
-	if cfg.Model == "" {
-		cfg.Model = defaultLLMConfig.Model
-	}
+	cfg = cfg.withDefaults()
 	baseURL := strings.TrimRight(cfg.BaseURL, "/")
 
 	initHistory()
@@ -190,6 +191,31 @@ type LLMConfig struct {
 var defaultLLMConfig = LLMConfig{
 	BaseURL: "https://api.openai.com/v1",
 	Model:   "gpt-4o-mini",
+}
+
+// withDefaults 补齐未配置的 BaseURL/Model：网页端 loadLLMConfig 会补，
+// Bot 直接用启动时读到的配置，清空"API 地址"后请求会发往相对路径而失败
+func (c LLMConfig) withDefaults() LLMConfig {
+	if c.BaseURL == "" {
+		c.BaseURL = defaultLLMConfig.BaseURL
+	}
+	if c.Model == "" {
+		c.Model = defaultLLMConfig.Model
+	}
+	return c
+}
+
+// stripCodeFence 去掉模型常给 JSON 套上的 ```json … ``` 围栏
+func stripCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	s = strings.TrimPrefix(s, "```")
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "```"))
 }
 
 // CallLLMWithContext 带上下文的 AI 对话（导出包装 callLLM）

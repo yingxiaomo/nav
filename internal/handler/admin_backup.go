@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/YingXiaoMo/nav/internal/db"
 	"github.com/YingXiaoMo/nav/internal/db/queries"
 	"github.com/YingXiaoMo/nav/internal/model"
 	"github.com/YingXiaoMo/nav/internal/remote"
@@ -76,84 +78,116 @@ type adminBackupImport struct {
 // ExportBackup handles GET /api/v1/admin/backup.
 func (h *Handler) ExportBackup() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		db := h.DB
-
-		settingsMap, err := queries.GetAllSettings(r.Context(), db)
+		tx, err := h.DB.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 		if err != nil {
+			slog.Error("备份导出: 开启事务失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
+			return
+		}
+		defer tx.Rollback()
+
+		backup := adminBackupExport{
+			Version: 1, ExportedAt: model.Now(), Settings: make(map[string]string),
+			Categories: []backupCategory{}, Bookmarks: []backupBookmark{},
+			Todos: []model.Todo{}, Notes: []model.Note{}, MonitorTargets: []backupMonitorTarget{},
+		}
+		// 所有表使用同一快照；查询/扫描失败时不可返回看似完整的部分备份。
+		readRows := func(query string, scan func(*sql.Rows) error) error {
+			rows, err := tx.QueryContext(r.Context(), query)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				if err := scan(rows); err != nil {
+					return err
+				}
+			}
+			return rows.Err()
+		}
+
+		if err := readRows(`SELECT key, value FROM settings`, func(rows *sql.Rows) error {
+			var key, value string
+			if err := rows.Scan(&key, &value); err != nil {
+				return err
+			}
+			backup.Settings[key] = value
+			return nil
+		}); err != nil {
 			slog.Error("备份导出: 获取设置失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-		if settingsMap == nil {
-			settingsMap = make(map[string]string)
-		}
-
-		catRows, err := queries.GetAllCategories(r.Context(), db)
-		if err != nil {
+		if err := readRows(`SELECT id, title, icon, "order", created_at FROM categories ORDER BY "order"`, func(rows *sql.Rows) error {
+			var cat backupCategory
+			if err := rows.Scan(&cat.ID, &cat.Title, &cat.Icon, &cat.Order, &cat.CreatedAt); err != nil {
+				return err
+			}
+			backup.Categories = append(backup.Categories, cat)
+			return nil
+		}); err != nil {
 			slog.Error("备份导出: 获取分类失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-		exportCats := make([]backupCategory, 0, len(catRows))
-		for _, cat := range catRows {
-			exportCats = append(exportCats, backupCategory{
-				ID: cat.ID, Title: cat.Title, Icon: cat.Icon,
-				Order: cat.Order, CreatedAt: cat.CreatedAt,
-			})
-		}
-
-		bmRows, err := queries.GetAllBookmarks(r.Context(), db, "")
-		if err != nil {
+		if err := readRows(`SELECT id, category_id, COALESCE(parent_id,''), title, url, icon, COALESCE(description,''), "order", created_at, is_folder FROM bookmarks ORDER BY "order"`, func(rows *sql.Rows) error {
+			var bm backupBookmark
+			if err := rows.Scan(&bm.ID, &bm.CategoryID, &bm.ParentID, &bm.Title, &bm.URL, &bm.Icon, &bm.Description, &bm.Order, &bm.CreatedAt, &bm.IsFolder); err != nil {
+				return err
+			}
+			backup.Bookmarks = append(backup.Bookmarks, bm)
+			return nil
+		}); err != nil {
 			slog.Error("备份导出: 获取书签失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-		exportBMs := make([]backupBookmark, 0, len(bmRows))
-		for _, bm := range bmRows {
-			exportBMs = append(exportBMs, backupBookmark{
-				ID: bm.ID, CategoryID: bm.CategoryID, ParentID: bm.ParentID, IsFolder: bm.IsFolder,
-				Title: bm.Title, URL: bm.URL, Icon: bm.Icon, Description: bm.Description,
-				Order: bm.Order, CreatedAt: bm.CreatedAt,
-			})
-		}
-
-		todoRows, err := queries.GetAllTodos(r.Context(), db)
-		if err != nil {
+		if err := readRows(`SELECT id, text, completed, created_at FROM todos ORDER BY created_at`, func(rows *sql.Rows) error {
+			var todo model.Todo
+			if err := rows.Scan(&todo.ID, &todo.Text, &todo.Completed, &todo.CreatedAt); err != nil {
+				return err
+			}
+			backup.Todos = append(backup.Todos, todo)
+			return nil
+		}); err != nil {
 			slog.Error("备份导出: 获取待办失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-
-		noteRows, err := queries.GetAllNotes(r.Context(), db)
-		if err != nil {
+		if err := readRows(`SELECT id, title, content, updated_at FROM notes ORDER BY updated_at DESC`, func(rows *sql.Rows) error {
+			var note model.Note
+			if err := rows.Scan(&note.ID, &note.Title, &note.Content, &note.UpdatedAt); err != nil {
+				return err
+			}
+			backup.Notes = append(backup.Notes, note)
+			return nil
+		}); err != nil {
 			slog.Error("备份导出: 获取笔记失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-
-		exportMTs := make([]backupMonitorTarget, 0)
-		mtRows, err := db.QueryContext(r.Context(),
-			`SELECT id, name, url, COALESCE(icon,''), COALESCE(mac,''), timeout, created_at, COALESCE(ssh_user,''), COALESCE(ssh_pass,''), COALESCE(check_type,'') FROM monitor_targets ORDER BY created_at`)
-		if err != nil {
-			slog.Warn("备份导出: 获取监控目标失败", "error", err)
-		} else {
-			defer mtRows.Close()
-			for mtRows.Next() {
-				var mt backupMonitorTarget
-				if err := mtRows.Scan(&mt.ID, &mt.Name, &mt.URL, &mt.Icon, &mt.MAC, &mt.Timeout, &mt.CreatedAt, &mt.SSHUser, &mt.SSHPass, &mt.CheckType); err == nil {
-					exportMTs = append(exportMTs, mt)
-				}
+		if err := readRows(`SELECT id, name, url, COALESCE(icon,''), COALESCE(mac,''), timeout, created_at, COALESCE(ssh_user,''), COALESCE(ssh_pass,''), COALESCE(check_type,'') FROM monitor_targets ORDER BY created_at`, func(rows *sql.Rows) error {
+			var mt backupMonitorTarget
+			if err := rows.Scan(&mt.ID, &mt.Name, &mt.URL, &mt.Icon, &mt.MAC, &mt.Timeout, &mt.CreatedAt, &mt.SSHUser, &mt.SSHPass, &mt.CheckType); err != nil {
+				return err
 			}
+			backup.MonitorTargets = append(backup.MonitorTargets, mt)
+			return nil
+		}); err != nil {
+			slog.Error("备份导出: 获取监控目标失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
+			return
 		}
 
-		// 会话签名密钥绝不出现在备份文件里：拿到它即可离线伪造任意管理员会话。
-		// 导入侧对保护键"以导入前现值恢复"，剥离后不影响恢复流程。
-		delete(settingsMap, "session_secret")
-
-		backup := adminBackupExport{
-			Version: 1, ExportedAt: model.Now(),
-			Settings: settingsMap, Categories: exportCats, Bookmarks: exportBMs,
-			Todos: todoRows, Notes: noteRows, MonitorTargets: exportMTs,
+		// 会话签名密钥不可随备份导出，导入时保留目标实例的现值。
+		delete(backup.Settings, "session_secret")
+		if h.DockerMeta != nil {
+			backup.DockerMetadata = h.DockerMeta.GetAll()
+		}
+		if err := tx.Commit(); err != nil {
+			slog.Error("备份导出: 提交事务失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
+			return
 		}
 		model.RespondJSON(w, http.StatusOK, backup)
 	}
@@ -162,8 +196,6 @@ func (h *Handler) ExportBackup() http.HandlerFunc {
 // ImportBackup handles POST /api/v1/admin/backup.
 func (h *Handler) ImportBackup() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		db := h.DB
-
 		var body adminBackupImport
 		r.Body = http.MaxBytesReader(w, r.Body, 10<<20) // 10MB limit
 		if !model.DecodeJSON(r, &body) {
@@ -176,14 +208,14 @@ func (h *Handler) ImportBackup() http.HandlerFunc {
 		}
 
 		// 保存全部现有设置，避免导入覆盖未备份的配置（如 bot_config、ai_config 等）
-		existingSettings, err := queries.GetAllSettings(r.Context(), db)
+		existingSettings, err := queries.GetAllSettings(r.Context(), h.DB)
 		if err != nil {
 			slog.Error("备份导入: 读取现有设置失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "恢复失败")
 			return
 		}
 
-		tx, err := db.BeginTx(r.Context(), nil)
+		tx, err := h.DB.BeginTx(r.Context(), nil)
 		if err != nil {
 			slog.Error("备份导入: 开启事务失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "恢复失败")
@@ -248,6 +280,12 @@ func (h *Handler) ImportBackup() http.HandlerFunc {
 				model.RespondError(w, http.StatusInternalServerError, "恢复失败")
 				return
 			}
+		}
+		// 旧版备份里可能有子项与父项分类不一致的书签：不对齐则 GetData 看不到，下次整体保存还会删掉。
+		if err := db.AlignBookmarkCategories(r.Context(), tx); err != nil {
+			slog.Error("备份导入: 对齐书签分类失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "恢复失败")
+			return
 		}
 
 		for _, todo := range body.Todos {

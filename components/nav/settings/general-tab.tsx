@@ -51,7 +51,7 @@ interface GeneralTabProps {
   localData: DataSchema;
   setLocalData: React.Dispatch<React.SetStateAction<DataSchema>>;
   onRefreshWallpaper?: () => void;
-  onSave?: (data: DataSchema) => Promise<void>; 
+  onSave?: (data: DataSchema) => Promise<boolean | void>;
   uploadWallpaper?: (file: File, onProgress?: (progress: number) => void) => Promise<string>;
 }
 
@@ -65,24 +65,28 @@ export function GeneralTab({ localData, setLocalData, onRefreshWallpaper, onSave
   // 防抖保存：避免快速切换时频繁触发云同步
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDataRef = useRef<DataSchema | null>(null);
+  // 异步回调（定时器/卸载/上传完成）要拿最新的 onSave 与草稿，旧闭包会回滚期间的修改
+  const onSaveRef = useRef(onSave);
+  const localDataRef = useRef(localData);
+  useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
+  useEffect(() => { localDataRef.current = localData; }, [localData]);
+
+  const flushSave = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    const data = pendingDataRef.current;
+    pendingDataRef.current = null;
+    if (data) onSaveRef.current?.(data);
+  }, []);
 
   const debouncedSave = useCallback((data: DataSchema) => {
     pendingDataRef.current = data;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      if (pendingDataRef.current && onSave) {
-        onSave(pendingDataRef.current);
-        pendingDataRef.current = null;
-      }
-    }, 500);
-  }, [onSave]);
+    saveTimerRef.current = setTimeout(flushSave, 500);
+  }, [flushSave]);
 
-  // 组件卸载时清除定时器
-  useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-  }, []);
+  // 卸载（切换标签页/关闭设置）时立即发出待保存的修改，只清定时器会丢掉最后一次改动
+  useEffect(() => flushSave, [flushSave]);
 
   const handleUploadClick = () => {
     fileInputRef.current?.click();
@@ -119,19 +123,17 @@ export function GeneralTab({ localData, setLocalData, onRefreshWallpaper, onSave
       setUploadProgress(100);
       setUploadStatus("上传成功！");
       
-      const newData = {
-        ...localData,
-        settings: {
-          ...localData.settings,
-          wallpaperType: 'url' as const,
-          wallpaper: url
-        }
-      };
-      setLocalData(newData);
+      // 上传期间草稿可能有其它修改：函数式更新只改壁纸字段，不用旧闭包整体覆盖
+      const applyWallpaper = (data: DataSchema): DataSchema => ({
+        ...data,
+        settings: { ...data.settings, wallpaperType: 'url' as const, wallpaper: url },
+      });
+      setLocalData(applyWallpaper);
       
-      if (onSave) {
+      const save = onSaveRef.current;
+      if (save) {
         setUploadStatus("正在同步配置...");
-        await onSave(newData);
+        await save(applyWallpaper(localDataRef.current));
         setUploadStatus("配置同步完成！");
       }
       

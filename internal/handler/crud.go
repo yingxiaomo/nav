@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"net/http"
+	"reflect"
 
 	"github.com/YingXiaoMo/nav/internal/model"
 )
@@ -26,6 +27,15 @@ func (h *Handler) handleList(entityName string, listFn func(context.Context, *sq
 	}
 }
 
+// isNilItem 查询函数返回的 (*T)(nil) 装进 any 后与 nil 不相等，需按反射判空。
+func isNilItem(item any) bool {
+	if item == nil {
+		return true
+	}
+	v := reflect.ValueOf(item)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
 // handleGet wraps: id → query → 404 → RespondJSON
 func (h *Handler) handleGet(entityName string, getFn func(context.Context, *sql.DB, string) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -36,7 +46,7 @@ func (h *Handler) handleGet(entityName string, getFn func(context.Context, *sql.
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-		if item == nil {
+		if isNilItem(item) {
 			model.RespondError(w, http.StatusNotFound, entityName+"不存在")
 			return
 		}
@@ -91,7 +101,7 @@ func (h *Handler) handleDelete(entityName string,
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-		if existing == nil {
+		if isNilItem(existing) {
 			model.RespondError(w, http.StatusNotFound, entityName+"不存在")
 			return
 		}

@@ -2,16 +2,18 @@
 
 import { useState, useRef, useEffect } from "react";
 import { ChevronDown, Cpu, HardDrive, XCircle, Box, MemoryStick, Container, FileText, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
-  uptimeStr, serverName, parseContainerUrl,
+  uptimeStr, serverName, parseContainerUrl, metricStr,
 } from "@/lib/types/monitor";
 import { formatFileSize } from "@/lib/utils/format";
 import { CircleProgress } from "@/components/features/circle-progress";
 import { MonitorEditDialog } from "@/components/features/monitor-edit-dialog";
 import { LogViewer } from "@/components/features/log-viewer";
 import { useMonitorData } from "@/lib/hooks/use-monitor-data";
-import type { MonitorEditTarget } from "@/lib/types/monitor";
+import type { ConfirmState, MonitorEditTarget } from "@/lib/types/monitor";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useMonitorConfig } from "@/lib/hooks/use-monitor-config";
 import { useUIStore } from "@/lib/stores";
 import { apiWrite } from "@/lib/utils/api";
@@ -22,6 +24,7 @@ export function SystemStatusFloater() {
   const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [editTarget, setEditTarget] = useState<MonitorEditTarget | null>(null);
   const [logContainer, setLogContainer] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<Omit<ConfirmState, "open"> | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const dragSrc = useRef<string | null>(null);
 
@@ -46,32 +49,39 @@ export function SystemStatusFloater() {
   const handleWake = async (id: string) => {
     const mac = getMac(id);
     if (!mac) return;
-    await apiWrite(baseUrl, `/api/v1/admin/monitor/wol/${id}`, { method: "POST", headers: authHeaders });
     setContextMenu(null);
+    if (await apiWrite(baseUrl, `/api/v1/admin/monitor/wol/${id}`, { method: "POST", headers: authHeaders })) {
+      toast.success("已发送 WOL 唤醒包");
+    } else {
+      toast.error("WOL 唤醒失败，请确认登录状态");
+    }
   };
 
   const handleDelete = async (id: string) => {
-    try {
-      await apiWrite(baseUrl, `/api/v1/admin/monitor/checks/${id}`, { method: "DELETE", headers: authHeaders });
-      setContextMenu(null);
+    if (await apiWrite(baseUrl, `/api/v1/admin/monitor/checks/${id}`, { method: "DELETE", headers: authHeaders })) {
       setTimeout(refresh, 500);
-    } catch {}
+    } else {
+      toast.error("删除失败，请确认登录状态");
+    }
   };
 
   const handleDockerReorder = async (names: string[]) => {
-    try {
-      await apiWrite(baseUrl, "/api/v1/admin/docker/reorder", {
-        method: "PUT", headers: authHeaders, body: { order: names },
-      });
-    } catch {}
+    if (await apiWrite(baseUrl, "/api/v1/admin/docker/reorder", {
+      method: "PUT", headers: authHeaders, body: { order: names },
+    })) {
+      refresh();
+    } else {
+      toast.error("保存容器排序失败，请确认登录状态");
+    }
   };
 
   const handleDockerAction = async (name: string, action: "start" | "stop" | "restart") => {
-    try {
-      await apiWrite(baseUrl, `/api/v1/admin/docker/${encodeURIComponent(name)}/${action}`, { method: "POST", headers: authHeaders });
-      setTimeout(refresh, 1000);
-    } catch {}
     setContextMenu(null);
+    if (await apiWrite(baseUrl, `/api/v1/admin/docker/${encodeURIComponent(name)}/${action}`, { method: "POST", headers: authHeaders })) {
+      setTimeout(refresh, 1000);
+    } else {
+      toast.error(`容器${{ start: "启动", stop: "停止", restart: "重启" }[action]}失败，请确认登录状态`);
+    }
   };
 
   const cpuPct = sys?.cpu?.usage ?? 0;
@@ -88,16 +98,17 @@ export function SystemStatusFloater() {
   const offlineCount = totalCount - runningCount;
   const glassPanel = "bg-background/70 dark:bg-background/60 backdrop-blur-xl border border-border/40";
 
+  // 确认框（Radix Dialog，z-50 portal）打开时浮窗让出层级，否则展开的浮窗会盖住确认按钮
   return (
-    <div className="fixed top-4 right-4 z-[60]" style={{ width: "min(360px, calc(100vw - 32px))" }}>
+    <div className={cn("fixed top-4 right-4", confirm ? "z-40" : "z-[60]")} style={{ width: "min(360px, calc(100vw - 32px))" }}>
 
       {/* Collapsed pill — grid 5 columns, equal spacing */}
       <div className={cn("flex items-center justify-between px-3 h-10 cursor-pointer select-none rounded-2xl transition-all duration-300 hover:border-border/80 grid grid-cols-5", glassPanel)} onClick={() => setExpanded(!expanded)}>
         <div className="flex items-center gap-1.5 justify-center text-sm font-medium tabular-nums">
-          <Cpu className="w-4 h-4 text-blue-400 shrink-0" /><span>{cpuPct}%</span>
+          <Cpu className="w-4 h-4 text-blue-400 shrink-0" /><span>{metricStr(cpuPct, "%")}</span>
         </div>
         <div className="flex items-center gap-1.5 justify-center text-sm font-medium tabular-nums">
-          <MemoryStick className="w-4 h-4 text-amber-400 shrink-0" /><span>{memPct}%</span>
+          <MemoryStick className="w-4 h-4 text-amber-400 shrink-0" /><span>{metricStr(memPct, "%")}</span>
         </div>
         <div className="flex items-center justify-center w-8 h-8 mx-auto rounded-full bg-muted/30 hover:bg-muted/50 transition-colors shrink-0">
           <ChevronDown className={cn("w-5 h-5 text-muted-foreground/70 transition-transform", expanded && "rotate-180")} />
@@ -120,7 +131,7 @@ export function SystemStatusFloater() {
                 <div className="text-xs mt-0.5 text-muted-foreground">⏱ {sys ? uptimeStr(sys.uptime) : "加载中..."}</div>
               </div>
               <div className="flex gap-4">
-                <CircleProgress percent={cpuPct} size={56} stroke={5} color={cpuC} label="CPU" sub={sys ? `${sys.cpu.cores}核` : "—"} />
+                <CircleProgress percent={cpuPct} size={56} stroke={5} color={cpuC} label="CPU" sub={sys ? metricStr(sys.cpu.cores, "核") : "—"} />
                 <CircleProgress percent={memPct} size={56} stroke={5} color={memC} label="RAM" sub={sys ? `${formatFileSize(sys.memory.used)} / ${formatFileSize(sys.memory.total)}` : "—"} />
               </div>
             </div>
@@ -198,7 +209,7 @@ export function SystemStatusFloater() {
               <span>总量 {sys ? formatFileSize(sys.disk?.total) : "-"}</span>
             </div>
             <div className="h-2 rounded-full bg-border/60">
-              <div className="h-full rounded-full transition-all duration-1000" style={{ width: Math.min(diskPct, 100) + "%", background: diskC }} />
+              <div className="h-full rounded-full transition-all duration-1000" style={{ width: Math.max(0, Math.min(diskPct, 100)) + "%", background: diskC }} />
             </div>
           </div>
         </div>
@@ -207,7 +218,7 @@ export function SystemStatusFloater() {
       {/* Context menu */}
       {contextMenu && (
         <div ref={menuRef} className="fixed z-[70] min-w-[140px] rounded-xl backdrop-blur-xl border border-border/40 p-1 shadow-2xl"
-          style={{ left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 160)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 140)), background: "hsl(var(--background) / 0.85)" }}
+          style={{ left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 160)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 160)), background: "hsl(var(--background) / 0.85)" }}
         >
           {!contextMenu.id.startsWith("docker:") && (
             <>
@@ -236,7 +247,11 @@ export function SystemStatusFloater() {
                 SSH 连接
               </button>
             )}
-            <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 rounded-lg transition-colors" onClick={() => handleDelete(contextMenu.id)}>
+            <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 rounded-lg transition-colors" onClick={() => {
+              const id = contextMenu.id;
+              setContextMenu(null);
+              setConfirm({ title: "删除监控目标", description: `确定删除「${targets.find(t => t.id === id)?.name ?? id}」？此操作不可撤销。`, confirmText: "删除", variant: "destructive", onConfirm: () => handleDelete(id) });
+            }}>
               <Trash2 className="w-3 h-3" /> 删除
             </button>
             </>
@@ -248,6 +263,13 @@ export function SystemStatusFloater() {
           )}
           {contextMenu.id.startsWith("docker:") && (
             <>
+              <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-foreground/80 hover:bg-accent rounded-lg transition-colors" onClick={() => {
+                const name = contextMenu.id.replace("docker:", "");
+                setEditTarget({ id: contextMenu.id, name: getDockerLabel(name), icon: dockerMeta[name]?.icon, url: getDockerUrl(name) });
+                setContextMenu(null);
+              }}>
+                编辑
+              </button>
               <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-foreground/80 hover:bg-accent rounded-lg transition-colors" onClick={() => handleDockerAction(contextMenu.id.replace("docker:", ""), "start")}>
                 启动
               </button>
@@ -257,7 +279,11 @@ export function SystemStatusFloater() {
               <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-cyan-400 hover:bg-cyan-500/10 rounded-lg transition-colors" onClick={() => { setLogContainer(contextMenu.id.replace("docker:", "")); setContextMenu(null); }}>
                 <FileText className="w-3 h-3" /> 日志
               </button>
-              <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 rounded-lg transition-colors" onClick={() => handleDockerAction(contextMenu.id.replace("docker:", ""), "stop")}>
+              <button className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 rounded-lg transition-colors" onClick={() => {
+                const name = contextMenu.id.replace("docker:", "");
+                setContextMenu(null);
+                setConfirm({ title: "停止容器", description: `确定停止容器「${getDockerLabel(name)}」？`, confirmText: "停止", variant: "destructive", onConfirm: () => handleDockerAction(name, "stop") });
+              }}>
                 停止
               </button>
             </>
@@ -273,6 +299,18 @@ export function SystemStatusFloater() {
           authHeaders={authHeaders}
           onClose={() => setEditTarget(null)}
           onSaved={() => { setEditTarget(null); refresh(); }}
+        />
+      )}
+
+      {confirm && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => { if (!open) setConfirm(null); }}
+          title={confirm.title}
+          description={confirm.description}
+          confirmText={confirm.confirmText}
+          variant={confirm.variant}
+          onConfirm={() => { confirm.onConfirm(); setConfirm(null); }}
         />
       )}
 

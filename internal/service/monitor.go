@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os/exec"
 	"runtime"
@@ -21,15 +22,20 @@ import (
 // HealthChecker periodically performs HTTP health checks on monitor targets
 // and holds the most recent results in memory.
 type HealthChecker struct {
-	db      *sql.DB
-	results map[string]model.CheckResult
-	mu      sync.RWMutex
-	running bool
-	muRun   sync.Mutex
-	ticker  *time.Ticker
-	cancel  context.CancelFunc
-	sem     chan struct{} // concurrency limiter
-	notify  Notifier
+	db          *sql.DB
+	results     map[string]model.CheckResult
+	gens        map[string]uint64 // 目标配置版本，编辑/删除时递增，用来丢弃旧配置的在途检查结果
+	mu          sync.RWMutex      // 保护 results、gens、notify
+	running     bool
+	muRun       sync.Mutex
+	lifecycleMu sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
+	started     bool
+	stopped     bool
+	wg          sync.WaitGroup
+	sem         chan struct{} // concurrency limiter
+	notify      Notifier      // 通知配置保存后经 SetNotifier 热替换，读写都须持有 mu
 }
 
 // Notifier 健康检查状态变更通知接口
@@ -45,9 +51,13 @@ const maxConcurrentHealthChecks = 10
 
 // NewHealthChecker creates a new HealthChecker.
 func NewHealthChecker(db *sql.DB, notifier ...Notifier) *HealthChecker {
+	ctx, cancel := context.WithCancel(context.Background())
 	hc := &HealthChecker{
+		ctx:     ctx,
+		cancel:  cancel,
 		db:      db,
 		results: make(map[string]model.CheckResult),
+		gens:    make(map[string]uint64),
 		sem:     make(chan struct{}, maxConcurrentHealthChecks),
 	}
 	if len(notifier) > 0 {
@@ -56,42 +66,65 @@ func NewHealthChecker(db *sql.DB, notifier ...Notifier) *HealthChecker {
 	return hc
 }
 
+// SetNotifier 替换告警通知器，nil 表示停用。通知配置原先只在启动时读取一次，改完要重启才生效。
+func (h *HealthChecker) SetNotifier(n Notifier) {
+	h.mu.Lock()
+	h.notify = n
+	h.mu.Unlock()
+}
+
 // Start begins periodic health checks every 60 seconds.
 func (h *HealthChecker) Start(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
-	h.cancel = cancel
-	h.ticker = time.NewTicker(60 * time.Second)
-
-	// Run first check immediately
-	h.runAllChecks(ctx)
+	h.lifecycleMu.Lock()
+	if h.started || h.stopped {
+		h.lifecycleMu.Unlock()
+		return
+	}
+	h.started = true
+	h.wg.Add(1)
+	stop := context.AfterFunc(ctx, h.cancel)
+	h.lifecycleMu.Unlock()
 
 	go func() {
+		defer h.wg.Done()
+		defer stop()
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
 		cleanupTicker := time.NewTicker(24 * time.Hour)
 		defer cleanupTicker.Stop()
-
+		h.runAllChecks(h.ctx)
 		for {
 			select {
-			case <-h.ticker.C:
-				h.runAllChecks(ctx)
+			case <-ticker.C:
+				h.runAllChecks(h.ctx)
 			case <-cleanupTicker.C:
 				if err := h.cleanOldHistory(); err != nil {
 					slog.Warn("清理历史检查记录失败", "error", err)
 				}
-			case <-ctx.Done():
+			case <-h.ctx.Done():
 				return
 			}
 		}
 	}()
 }
 
-// Stop stops the health checker.
+// Stop cancels checks and waits before callers close the database.
 func (h *HealthChecker) Stop() {
-	if h.ticker != nil {
-		h.ticker.Stop()
+	h.lifecycleMu.Lock()
+	h.stopped = true
+	h.cancel()
+	h.lifecycleMu.Unlock()
+	h.wg.Wait()
+}
+
+func (h *HealthChecker) beginCheck() (context.Context, bool) {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+	if h.stopped || h.ctx.Err() != nil {
+		return h.ctx, false
 	}
-	if h.cancel != nil {
-		h.cancel()
-	}
+	h.wg.Add(1)
+	return h.ctx, true
 }
 
 // GetResults returns all latest check results for all targets.
@@ -121,6 +154,15 @@ func (h *HealthChecker) GetResults() []model.CheckResult {
 // runAllChecks performs HTTP checks against all targets in the database.
 // Uses a semaphore to limit concurrent HTTP requests.
 func (h *HealthChecker) runAllChecks(ctx context.Context) {
+	lifecycleCtx, ok := h.beginCheck()
+	if !ok {
+		return
+	}
+	defer h.wg.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(lifecycleCtx, cancel)
+	defer stop()
 	h.muRun.Lock()
 	if h.running {
 		h.muRun.Unlock()
@@ -136,6 +178,10 @@ func (h *HealthChecker) runAllChecks(ctx context.Context) {
 		h.muRun.Unlock()
 	}()
 
+	// 先快照版本再读配置：读到旧配置的检查，其版本必然早于编辑/删除后的版本
+	h.mu.RLock()
+	gens := maps.Clone(h.gens)
+	h.mu.RUnlock()
 	targets := h.getTargets()
 	if len(targets) == 0 {
 		return
@@ -143,61 +189,94 @@ func (h *HealthChecker) runAllChecks(ctx context.Context) {
 
 	var wg sync.WaitGroup
 	for i := range targets {
+		select {
+		case h.sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
-		h.sem <- struct{}{} // acquire — blocks if already at max concurrency
 		go func(t model.MonitorTarget) {
 			defer wg.Done()
 			defer func() { <-h.sem }() // release
 			result := h.checkTarget(ctx, t)
 
-			// 取旧状态用于检测宕机↔恢复的翻转
-			h.mu.Lock()
-			prev, hadPrev := h.results[result.ID]
-			h.results[result.ID] = result
-			h.mu.Unlock()
-
-			// 记录历史，供在线率统计
-			h.recordHistory(result)
-
-			if h.notify != nil {
-				switch {
-				case result.Status != "ok":
-					// 宕机：按 cooldown 告警。检查与标记原子完成，
-					// 防未来调用方并发时重复发送
-					if h.notify.TryNotify(result.ID) {
-						h.notify.Send(result.Name, result.URL, result.Status)
-					}
-				case hadPrev && prev.Status != "ok":
-					// 宕机→恢复：一次性恢复通知，并清冷却让下次宕机立即告警
-					h.notify.SendRecovery(result.Name, result.URL)
-					h.notify.ClearNotified(result.ID)
-				}
+			if ctx.Err() != nil || !h.updateResult(result, gens[t.ID]) {
+				return
 			}
+			h.recordHistory(result)
 		}(targets[i])
 	}
 	wg.Wait()
+}
+
+// updateResult keeps cached state and notification cooldown transitions atomic.
+// gen 是读取目标配置前取的版本；期间目标被编辑或删除就丢弃结果并返回 false，
+// 否则旧地址的在途检查会覆盖新结果、误发告警，或给已删除的目标写结果和历史。
+func (h *HealthChecker) updateResult(result model.CheckResult, gen uint64) bool {
+	h.mu.Lock()
+	if h.gens[result.ID] != gen {
+		h.mu.Unlock()
+		return false
+	}
+	prev, hadPrev := h.results[result.ID]
+	h.results[result.ID] = result
+	n := h.notify
+	var alert, recovery bool
+	if n != nil {
+		if result.Status != "ok" {
+			alert = n.TryNotify(result.ID)
+		} else if hadPrev && prev.Status != "ok" {
+			recovery = true
+			n.ClearNotified(result.ID)
+		}
+	}
+	h.mu.Unlock()
+	if alert {
+		n.Send(result.Name, result.URL, result.Status)
+	}
+	if recovery {
+		n.SendRecovery(result.Name, result.URL)
+	}
+	return true
+}
+
+// genOf 返回目标当前的配置版本，须在读取该目标配置之前调用（见 updateResult）。
+func (h *HealthChecker) genOf(id string) uint64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.gens[id]
+}
+
+// forgetTarget 在编辑或删除目标后调用：递增版本让在途的旧检查作废，并清掉缓存结果和告警冷却。
+// 不清冷却的话，修好地址后没有旧结果可比、不会触发恢复，冷却期内再次宕机就不告警了。
+func (h *HealthChecker) forgetTarget(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.gens[id]++
+	delete(h.results, id)
+	if h.notify != nil {
+		h.notify.ClearNotified(id)
+	}
 }
 
 // checkTarget performs a check against a target.
 // For HTTP targets: tries HEAD first, falls back to GET.
 // For Ping targets: uses system ping command.
 func (h *HealthChecker) checkTarget(ctx context.Context, target model.MonitorTarget) model.CheckResult {
-	if target.CheckType == "ping" {
-		return h.pingTarget(target)
-	}
-
 	timeout := target.Timeout
 	if timeout <= 0 {
 		timeout = 5000
 	}
-
-	client := &http.Client{
-		Timeout: time.Duration(timeout) * time.Millisecond,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+	defer cancel()
+	if target.CheckType == "ping" {
+		return h.pingTarget(ctx, target)
 	}
 
+	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
 	return h.doCheck(client, ctx, target)
 }
 
@@ -244,7 +323,7 @@ func (h *HealthChecker) doCheck(client *http.Client, ctx context.Context, target
 }
 
 // pingTarget 通过 ICMP Ping 检查目标可达性
-func (h *HealthChecker) pingTarget(target model.MonitorTarget) model.CheckResult {
+func (h *HealthChecker) pingTarget(ctx context.Context, target model.MonitorTarget) model.CheckResult {
 	host := target.URL
 	// 去掉协议前缀
 	host = strings.TrimPrefix(host, "http://")
@@ -263,9 +342,10 @@ func (h *HealthChecker) pingTarget(target model.MonitorTarget) model.CheckResult
 	now := model.Now()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("ping", "-n", count, "-w", strconv.Itoa(timeout), host)
+		cmd = exec.CommandContext(ctx, "ping", "-n", count, "-w", strconv.Itoa(timeout), host)
 	} else {
-		cmd = exec.Command("ping", "-c", count, "-W", strconv.Itoa(timeout/1000), host)
+		// Unix 的 -W 单位因平台而异，由 context 统一限制毫秒级总时长。
+		cmd = exec.CommandContext(ctx, "ping", "-c", count, host)
 	}
 
 	start := time.Now()
@@ -346,7 +426,7 @@ func (h *HealthChecker) GetTargets() []model.MonitorTarget {
 
 // getTargets retrieves all monitor targets from the database.
 func (h *HealthChecker) getTargets() []model.MonitorTarget {
-	rows, err := h.db.QueryContext(context.Background(),
+	rows, err := h.db.QueryContext(h.ctx,
 		"SELECT id, name, url, COALESCE(icon,''), COALESCE(mac,''), timeout, created_at, COALESCE(ssh_user,''), COALESCE(ssh_pass,''), COALESCE(check_type,'') FROM monitor_targets ORDER BY created_at",
 	)
 	if err != nil {
@@ -430,9 +510,13 @@ func (h *HealthChecker) GetUptimeAll() map[string]float64 {
 // AddTarget creates a new monitor target and triggers an immediate check.
 // Returns the created target and any error.
 func (h *HealthChecker) AddTarget(input model.MonitorTargetInput) (*model.MonitorTarget, error) {
-	timeout := input.Timeout
-	if timeout <= 0 {
-		timeout = 5000
+	timeout := 5000
+	if input.Timeout != nil && *input.Timeout > 0 {
+		timeout = *input.Timeout
+	}
+	var checkType string
+	if input.CheckType != nil {
+		checkType = *input.CheckType
 	}
 
 	target := model.MonitorTarget{
@@ -445,9 +529,10 @@ func (h *HealthChecker) AddTarget(input model.MonitorTargetInput) (*model.Monito
 		CreatedAt: model.Now(),
 		SSHUser:   input.SSHUser,
 		SSHPass:   input.SSHPass,
-		CheckType: input.CheckType,
+		CheckType: checkType,
 	}
 
+	gen := h.genOf(target.ID)
 	_, err := h.db.Exec(
 		"INSERT INTO monitor_targets (id, name, url, icon, mac, timeout, created_at, ssh_user, ssh_pass, check_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		target.ID, target.Name, target.URL, target.Icon, target.MAC, target.Timeout, target.CreatedAt, target.SSHUser, secret.Encrypt(target.SSHPass), target.CheckType,
@@ -458,21 +543,30 @@ func (h *HealthChecker) AddTarget(input model.MonitorTargetInput) (*model.Monito
 
 	// 首检放后台：同步检查最长阻塞 HTTP 请求 timeout 毫秒（目标多时成倍放大），
 	// 结果由下一轮巡检周期自然补全（检查间隔 60s，数据延迟可接受）
-	go func() {
-		result := h.checkTarget(context.Background(), target)
-		h.mu.Lock()
-		h.results[result.ID] = result
-		h.mu.Unlock()
-	}()
+	if ctx, ok := h.beginCheck(); ok {
+		go func() {
+			defer h.wg.Done()
+			result := h.checkTarget(ctx, target)
+			if ctx.Err() == nil {
+				h.updateResult(result, gen)
+			}
+		}()
+	}
 
 	return &target, nil
 }
 
 // UpdateTarget updates an existing monitor target.
+// 编辑弹窗不发 timeout/checkType，SSH 密码留空表示不改：这些字段缺省时 COALESCE 保留库里的旧值。
+// 密码尤其不能覆盖：未配 NAV_SECRET_KEY 时解密失败显示为空，保存一次就会抹掉库里的密文。
 func (h *HealthChecker) UpdateTarget(id string, input model.MonitorTargetInput) error {
+	var pass any
+	if input.SSHPass != "" {
+		pass = secret.Encrypt(input.SSHPass)
+	}
 	result, err := h.db.Exec(
-		"UPDATE monitor_targets SET name=?, url=?, icon=?, mac=?, timeout=?, ssh_user=?, ssh_pass=?, check_type=? WHERE id=?",
-		input.Name, input.URL, input.Icon, input.MAC, input.Timeout, input.SSHUser, secret.Encrypt(input.SSHPass), input.CheckType, id,
+		"UPDATE monitor_targets SET name=?, url=?, icon=?, mac=?, timeout=COALESCE(?, timeout), ssh_user=?, ssh_pass=COALESCE(?, ssh_pass), check_type=COALESCE(?, check_type) WHERE id=?",
+		input.Name, input.URL, input.Icon, input.MAC, input.Timeout, input.SSHUser, pass, input.CheckType, id,
 	)
 	if err != nil {
 		return fmt.Errorf("更新监控目标失败: %w", err)
@@ -482,24 +576,26 @@ func (h *HealthChecker) UpdateTarget(id string, input model.MonitorTargetInput) 
 		return fmt.Errorf("监控目标不存在: %s", id)
 	}
 
-	// 清除内存中的旧结果，下次检查将使用新配置
-	h.mu.Lock()
-	delete(h.results, id)
-	h.mu.Unlock()
-
+	h.forgetTarget(id)
 	return nil
 }
 
 // CheckNow 对指定 ID 的目标立即执行一次健康检查，并更新内存结果。
 // 返回目标信息；如果目标不存在返回 nil。
 func (h *HealthChecker) CheckNow(id string) *model.MonitorTarget {
+	ctx, ok := h.beginCheck()
+	if !ok {
+		return nil
+	}
+	defer h.wg.Done()
+	gen := h.genOf(id)
 	targets := h.getTargets()
 	for _, t := range targets {
 		if t.ID == id {
-			result := h.checkTarget(context.Background(), t)
-			h.mu.Lock()
-			h.results[result.ID] = result
-			h.mu.Unlock()
+			result := h.checkTarget(ctx, t)
+			if ctx.Err() == nil {
+				h.updateResult(result, gen)
+			}
 			return &t
 		}
 	}
@@ -517,14 +613,7 @@ func (h *HealthChecker) DeleteTarget(id string) error {
 		return fmt.Errorf("监控目标不存在: %s", id)
 	}
 
-	h.mu.Lock()
-	delete(h.results, id)
-	h.mu.Unlock()
-
 	// 同步清理告警冷却记录，避免重建同名 id 后继承旧冷却窗口
-	if h.notify != nil {
-		h.notify.ClearNotified(id)
-	}
-
+	h.forgetTarget(id)
 	return nil
 }

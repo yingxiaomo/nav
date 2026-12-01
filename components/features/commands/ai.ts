@@ -14,7 +14,7 @@ export const handler: CommandHandler = async (args, ctx) => {
   const res = await request<{ reply?: string; error?: string }>(null, "/api/v1/ai/chat", {
     method: "POST", body: { message: argsStr },
   });
-  ctx.setGroups([{ label: "AI 回复", items: [{ id: "reply", title: res.ok ? (res.data.reply || res.data.error || "AI 调用失败") : "AI 调用失败", description: "" }] }]);
+  ctx.setGroups([{ label: "AI 回复", items: [{ id: "reply", title: res.ok ? (res.data.reply || res.data.error || "AI 调用失败") : "AI 调用失败", description: "", multiline: true }] }]);
   ctx.setLoading(false);
 };
 

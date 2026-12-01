@@ -113,6 +113,9 @@ func (h *Handler) UpdateSettings() http.HandlerFunc {
 			return
 		}
 
+		if v, ok := body["monitor_notify"]; ok {
+			h.reloadNotifier(v)
+		}
 		// Bot/AI 配置变更需重启进程生效（启动时读取；TG Bot 不做热重载，
 		// 避免为一次性场景维护 goroutine 生命周期）
 		if _, hasBot := body["bot_config"]; hasBot {
@@ -139,10 +142,16 @@ func (h *Handler) UpdateSetting() http.HandlerFunc {
 			return
 		}
 
+		if key == "device_config" {
+			body.Value = remote.EncryptDeviceConfigJSON(body.Value)
+		}
 		if err := queries.SetSetting(r.Context(), h.DB, key, body.Value); err != nil {
 			slog.Error("更新设置失败", "error", err, "key", key)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
+		}
+		if key == "monitor_notify" {
+			h.reloadNotifier(body.Value)
 		}
 
 		model.RespondJSON(w, http.StatusOK, map[string]any{"success": true})

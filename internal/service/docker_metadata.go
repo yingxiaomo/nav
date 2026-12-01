@@ -10,6 +10,9 @@ import (
 	"github.com/YingXiaoMo/nav/internal/model"
 )
 
+// dockerUnordered 是从未排过序的容器的排序值，排在手动排序的容器之后（前端缺省同样按 999）。
+const dockerUnordered = 999
+
 // DockerMetadataStore manages per-container metadata persisted in a JSON file.
 type DockerMetadataStore struct {
 	filePath string
@@ -93,6 +96,34 @@ func (s *DockerMetadataStore) Set(name string, meta model.DockerMetadata) error 
 	return s.save()
 }
 
+// SetInfo 只更新图标、备注名、地址，保留已有排序（整体覆盖会把拖拽好的顺序清掉）。
+func (s *DockerMetadataStore) SetInfo(name, icon, label, url string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	meta, ok := s.data[name]
+	if !ok {
+		meta.Order = dockerUnordered // 新条目默认 0 会被排到第一位
+	}
+	meta.Name, meta.Icon, meta.Label, meta.URL = name, icon, label, url
+	s.data[name] = meta
+	return s.save()
+}
+
+// SetOrder 按 names 的先后写入排序，没有元数据的容器新建条目，最后一次性落盘。
+func (s *DockerMetadataStore) SetOrder(names []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i, name := range names {
+		meta := s.data[name]
+		meta.Name = name
+		meta.Order = i
+		s.data[name] = meta
+	}
+	return s.save()
+}
+
 // GetAll returns all stored container metadata.
 // GetOrder returns the display order for a container name.
 func (s *DockerMetadataStore) GetOrder(name string) int {
@@ -101,7 +132,7 @@ func (s *DockerMetadataStore) GetOrder(name string) int {
 	if meta, ok := s.data[name]; ok {
 		return meta.Order
 	}
-	return 999
+	return dockerUnordered
 }
 
 func (s *DockerMetadataStore) GetAll() map[string]model.DockerMetadata {

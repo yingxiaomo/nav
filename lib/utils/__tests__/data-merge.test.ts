@@ -2,6 +2,33 @@ import { describe, it, expect } from "vitest";
 import { mergeItems, mergeCategories } from "../data-merge";
 import type { Category, LinkItem } from "../../types/types";
 
+describe("mergeCategories 去重", () => {
+  const L: LinkItem = { id: "L", title: "Link", url: "https://l.test" };
+  const ids = (cats: Category[]) => {
+    const walk = (items: LinkItem[], at: string): string[] =>
+      items.flatMap(i => [`${at}/${i.id}`, ...walk(i.children || [], `${at}/${i.id}`)]);
+    return cats.flatMap(c => walk(c.links, c.id));
+  };
+
+  it("未保存的跨分类移动合并后只保留本地位置", () => {
+    const remote: Category[] = [{ id: "A", title: "A", links: [L] }, { id: "B", title: "B", links: [] }];
+    const local: Category[] = [{ id: "A", title: "A", links: [] }, { id: "B", title: "B", links: [L] }];
+    expect(ids(mergeCategories(remote, local, structuredClone(remote)))).toEqual(["B/L"]);
+  });
+
+  it("移入文件夹后合并不再在顶层留一份", () => {
+    const F: LinkItem = { id: "F", title: "F", url: "", type: "folder", updatedAt: 1, children: [] };
+    const remote: Category[] = [{ id: "A", title: "A", updatedAt: 1, links: [{ ...L, updatedAt: 1 }, F] }];
+    const local: Category[] = [{ id: "A", title: "A", updatedAt: 1, links: [{ ...F, updatedAt: 5, children: [{ ...L, updatedAt: 5 }] }] }];
+    expect(ids(mergeCategories(remote, local, structuredClone(remote)))).toEqual(["A/F", "A/F/L"]);
+  });
+
+  it("本地没有的重复 id 保留第一次出现的位置", () => {
+    const remote: Category[] = [{ id: "A", title: "A", links: [L] }, { id: "B", title: "B", links: [L] }];
+    expect(ids(mergeCategories(remote, []))).toEqual(["A/L"]);
+  });
+});
+
 describe("mergeItems", () => {
   it("远程为空、无基线时保留本地独有项（防刷新丢数据）", () => {
     const local = [{ id: "1", title: "a", url: "https://a.com" }];

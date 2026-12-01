@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { withBasePath } from "@/lib/utils/paths";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -84,21 +85,21 @@ export const metadata: Metadata = {
 
   icons: {
     icon: [
-      { url: "/favicon.ico", type: "image/x-icon" },
-      { url: "/icon-16x16.png", sizes: "16x16", type: "image/png" },
-      { url: "/icon-32x32.png", sizes: "32x32", type: "image/png" },
+      { url: withBasePath("/favicon.ico"), type: "image/x-icon" },
+      { url: withBasePath("/icon-16x16.png"), sizes: "16x16", type: "image/png" },
+      { url: withBasePath("/icon-32x32.png"), sizes: "32x32", type: "image/png" },
     ],
-    shortcut: ["/favicon.ico"],
+    shortcut: [withBasePath("/favicon.ico")],
     apple: [
-      { url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+      { url: withBasePath("/apple-touch-icon.png"), sizes: "180x180", type: "image/png" },
     ],
     other: [
-      { rel: "android-chrome-192x192", url: "/android-chrome-192x192.png" },
-      { rel: "android-chrome-512x512", url: "/android-chrome-512x512.png" },
+      { rel: "android-chrome-192x192", url: withBasePath("/android-chrome-192x192.png") },
+      { rel: "android-chrome-512x512", url: withBasePath("/android-chrome-512x512.png") },
     ],
   },
 
-  manifest: "/site.webmanifest",
+  manifest: withBasePath("/site.webmanifest"),
 };
 
 export default function RootLayout({
@@ -110,7 +111,7 @@ export default function RootLayout({
     <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <meta name="msapplication-TileColor" content="#3b82f6" />
-        <meta name="msapplication-config" content="/browserconfig.xml" />
+        <meta name="msapplication-config" content={withBasePath("/browserconfig.xml")} />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="default" />

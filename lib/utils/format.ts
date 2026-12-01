@@ -37,6 +37,8 @@ export const formatTime = (date: Date | number): string => {
  * 格式化文件大小
  */
 export const formatFileSize = (bytes?: number): string => {
+  // -1 是非 Linux 后端的"不支持"哨兵值，Math.log 负数会得到 "NaN undefined"
+  if (bytes != null && bytes < 0) return '—';
   if (!bytes) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];

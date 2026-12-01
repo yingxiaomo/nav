@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import HomeClient from '@/components/home-client';
+import { withBasePath } from '@/lib/utils/paths';
 
 export default function Page() {
   let wallpapersBase64: string[] = [];
@@ -24,7 +25,7 @@ export default function Page() {
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
       wallpapersBase64 = shuffled.slice(0, Math.min(maxWallpapers, imageFiles.length))
-        .map(file => `/wallpapers/${file}`);
+        .map(file => withBasePath(`/wallpapers/${file}`));
 
       console.log(`已索引 ${wallpapersBase64.length} 张壁纸路径`);
     }

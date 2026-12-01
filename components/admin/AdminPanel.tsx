@@ -8,6 +8,8 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Toaster } from '@/components/ui/sonner';
+import { toast } from 'sonner';
 import { clearSensitiveLocalData } from "@/lib/utils/local-cleanup";
 import { req, API, StatusInfo, ConfirmState, TABS, TabId, Spinner } from './admin-tabs';
 
@@ -96,8 +98,11 @@ export default function AdminPanel() {
         confirmText={confirm.confirmText}
         variant={confirm.variant}
         loading={confirm.loading}
-        onConfirm={() => { confirm.onConfirm(); closeConfirm(); }}
+        // onConfirm 多为异步写操作，兜住异常并提示，避免未处理的 rejection 静默吞掉失败
+        onConfirm={() => { Promise.resolve(confirm.onConfirm()).catch(() => toast.error('操作失败，请重试')); closeConfirm(); }}
       />
+      {/* 后台各 tab 的 toast 提示依赖此挂载点（首页的 Toaster 在 home-client，不覆盖 /admin） */}
+      <Toaster position="top-center" />
     </div>
   );
 }
@@ -116,7 +121,7 @@ function TabContent({ tab, showConfirm }: { tab: TabId; showConfirm: (opts: Omit
     case 'backup': return <BackupTab showConfirm={showConfirm} />;
     case 'settings': return <SettingsTab />;
     case 'logs': return <LogsTab />;
-    case 'gallery': return <GalleryTab />;
+    case 'gallery': return <GalleryTab showConfirm={showConfirm} />;
   }
 }
 

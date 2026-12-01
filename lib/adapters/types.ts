@@ -10,6 +10,7 @@ import type { DataSchema } from "../types/types";
 
 /** 统一存储适配器接口 */
 export interface StorageAdapter {
+  /** null 只表示数据文件还不存在（保存时会创建）；网络、鉴权、解析等失败必须抛错 */
   load(): Promise<DataSchema | null>;
   save(data: DataSchema): Promise<boolean>;
   testConnection?(): Promise<void>;

@@ -253,7 +253,7 @@ func (h *Handler) SetDockerMetadata() http.HandlerFunc {
 			return
 		}
 
-		if err := h.DockerMeta.Set(name, model.DockerMetadata{Name: name, Icon: req.Icon, Label: req.Label, URL: req.URL}); err != nil {
+		if err := h.DockerMeta.SetInfo(name, req.Icon, req.Label, req.URL); err != nil {
 			slog.Error("保存 Docker 元数据失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "保存失败")
 			return
@@ -275,13 +275,10 @@ func (h *Handler) ReorderContainers() http.HandlerFunc {
 			return
 		}
 
-		for i, name := range req.Order {
-			if meta, err := h.DockerMeta.Get(name); err == nil {
-				meta.Order = i
-				if err := h.DockerMeta.Set(name, meta); err != nil {
-					slog.Error("保存容器排序失败", "container", name, "error", err)
-				}
-			}
+		if err := h.DockerMeta.SetOrder(req.Order); err != nil {
+			slog.Error("保存容器排序失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "保存失败")
+			return
 		}
 
 		model.RespondJSON(w, http.StatusOK, map[string]any{"success": true})

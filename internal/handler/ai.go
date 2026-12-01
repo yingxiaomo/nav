@@ -66,7 +66,8 @@ func (h *Handler) AIChat() http.HandlerFunc {
 func (h *Handler) AIConversation() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Message string `json:"message"`
+			Message        string `json:"message"`
+			ConversationID string `json:"conversation_id"`
 		}
 		if !model.DecodeJSON(r, &body) || body.Message == "" {
 			model.RespondError(w, http.StatusBadRequest, "请输入消息内容")
@@ -74,6 +75,11 @@ func (h *Handler) AIConversation() http.HandlerFunc {
 		}
 		if len(body.Message) > 4000 {
 			model.RespondError(w, http.StatusBadRequest, "消息过长，最多 4000 字符")
+			return
+		}
+		// 会话 ID 会成为内存里的历史键，限制长度防止撑大 map
+		if len(body.ConversationID) > 64 {
+			model.RespondError(w, http.StatusBadRequest, "会话 ID 过长")
 			return
 		}
 
@@ -89,6 +95,10 @@ func (h *Handler) AIConversation() http.HandlerFunc {
 		}
 
 		uid := h.sessionUID(r)
+		// 历史按会话隔离：AI 面板的每个话题各带一份上下文，新话题不串入旧话题的历史
+		if body.ConversationID != "" {
+			uid += "|" + body.ConversationID
+		}
 		reply := tgbot.CallLLMWithContext(cfg, uid, message)
 		model.RespondJSON(w, http.StatusOK, map[string]any{"reply": reply})
 	}
@@ -124,23 +134,25 @@ func (h *Handler) collectMonitorContext() string {
 	if h.HealthChecker != nil {
 		targets := h.HealthChecker.GetTargets()
 		results := h.HealthChecker.GetResults()
-		rMap := make(map[string]int64)
+		rMap := make(map[string]model.CheckResult, len(results))
 		for _, r := range results {
-			if r.Latency != nil {
-				rMap[r.ID] = *r.Latency
-			}
+			rMap[r.ID] = r
 		}
 		if len(targets) > 0 {
 			var lines []string
 			online, total := 0, len(targets)
 			for _, t := range targets {
-				lat := rMap[t.ID]
-				s := "❌"
-				if lat > 0 {
+				// 按检查状态判断在线：5xx 也带延迟，0ms 的正常结果也存在
+				r, ok := rMap[t.ID]
+				s, lat := "❌", "-"
+				if ok && r.Status == "ok" {
 					s = "✅"
 					online++
 				}
-				lines = append(lines, fmt.Sprintf("  %s %s — %dms", s, t.Name, lat))
+				if ok && r.Latency != nil {
+					lat = fmt.Sprintf("%dms", *r.Latency)
+				}
+				lines = append(lines, fmt.Sprintf("  %s %s — %s", s, t.Name, lat))
 			}
 			parts = append(parts, fmt.Sprintf("巡检: %d/%d 在线", online, total))
 			parts = append(parts, strings.Join(lines, "\n"))

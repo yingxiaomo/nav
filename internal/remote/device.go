@@ -3,6 +3,7 @@ package remote
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -17,6 +18,7 @@ type Device struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 	Label    string `json:"label,omitempty"`
+	passErr  error  // Load 时密码解密失败的原因，非空时 Exec 拒绝执行
 }
 
 // Config 设备配置列表
@@ -54,9 +56,14 @@ func (m *Manager) Load(data string) error {
 		return err
 	}
 	for i := range m.cfg.Devices {
-		if pass, err := secret.Decrypt(m.cfg.Devices[i].Password); err == nil {
-			m.cfg.Devices[i].Password = pass
+		d := &m.cfg.Devices[i]
+		pass, err := secret.Decrypt(d.Password)
+		if err != nil {
+			// 漏设或换了 NAV_SECRET_KEY：不能把密文当密码去登录，置空并在执行时明确报错
+			slog.Warn("解密设备 SSH 密码失败", "device", d.Name, "error", err)
+			d.passErr = err
 		}
+		d.Password = pass
 	}
 	return nil
 }
@@ -152,6 +159,9 @@ func (m *Manager) Exec(name, cmd string) (string, error) {
 	if d == nil {
 		return "", fmt.Errorf("未找到设备: %s", name)
 	}
+	if d.passErr != nil {
+		return "", fmt.Errorf("设备 %s 的 SSH 密码无法解密，请检查 NAV_SECRET_KEY: %w", d.Name, d.passErr)
+	}
 	return m.exec.ExecSSH(d.Host, d.Username, d.Password, cmd)
 }
 
@@ -169,7 +179,7 @@ func (m *Manager) FormatList() string {
 			label = d.Name
 		}
 		b.WriteString("\n " + label + " (" + d.Host + ")")
-		b.WriteString("\n  /device exec " + d.Name + " <命令>")
+		b.WriteString("\n  /device ssh " + d.Name + " <命令>")
 	}
 	return b.String()
 }

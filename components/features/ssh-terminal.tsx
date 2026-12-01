@@ -132,11 +132,18 @@ export function SSHTerminalPanel() {
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(termDiv);
-    setTimeout(() => fitAddon.fit(), 50);
 
     // 凭据通过 WS 首条消息传递，不进 URL 查询串（避免落入反代访问日志）
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${protocol}//${window.location.host}/api/v1/ws/ssh`);
+    // 远端 PTY 默认 80x24，终端尺寸每次变化都要同步过去
+    const sendSize = () => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+    };
+    // 面板隐藏（常驻挂载）或标签页未激活时容器尺寸为 0，此时 fit 会把终端压到最小尺寸
+    const fit = () => {
+      if (termDiv.clientWidth > 0 && termDiv.clientHeight > 0) fitAddon.fit();
+    };
 
     term.writeln(`\x1b[90m正在连接 ${cfg.user}@${cfg.host}:${cfg.port || 22} ...\x1b[0m`);
 
@@ -149,6 +156,8 @@ export function SSHTerminalPanel() {
         pass: cfg.pass,
         port: cfg.port || 22,
       }));
+      // 连接建立前 fit 触发的 resize 发不出去，这里补发当前尺寸
+      sendSize();
     };
     ws.onmessage = (e) => {
       if (e.data instanceof Blob) {
@@ -165,23 +174,18 @@ export function SSHTerminalPanel() {
     term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data));
     });
-    term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "resize", cols, rows }));
-      }
-    });
+    term.onResize(sendSize);
 
-    const onResize = () => fitAddon.fit();
-    window.addEventListener("resize", onResize);
+    // 拖动 ResizablePanel、窗口缩放、隐藏后重新显示都会改变容器尺寸；observe 时也会先触发一次
+    const observer = new ResizeObserver(fit);
+    observer.observe(termDiv);
 
     setInstances((prev) =>
       prev.map((i) => (i.id === id ? { ...i, term, ws, fitAddon } : i))
     );
 
-    // Store cleanup so resize listener is removed when terminal closes
-    cleanupRef.current.set(id, () => {
-      window.removeEventListener("resize", onResize);
-    });
+    // Store cleanup so the resize observer is removed when terminal closes
+    cleanupRef.current.set(id, () => observer.disconnect());
   }, []);
 
   const connect = useCallback((name: string, host: string, user: string, pass: string, port = 22) => {
@@ -196,9 +200,9 @@ export function SSHTerminalPanel() {
     setTimeout(() => initTerminal(id, { name, host, user, pass, port }), 80);
   }, [initTerminal]);
 
-  // 消费外部发起的连接请求
+  // 消费外部发起的连接请求；面板常驻挂载后可能处于隐藏状态，只在可见时建会话
   useEffect(() => {
-    if (!sshConnectRequest) return;
+    if (!sshConnectRequest || activePanel !== "ssh") return;
     if (sshConnectRequest.token === handledTokenRef.current) return;
     handledTokenRef.current = sshConnectRequest.token;
     connect(
@@ -209,7 +213,7 @@ export function SSHTerminalPanel() {
       sshConnectRequest.port || 22
     );
     clearSSHConnectRequest();
-  }, [sshConnectRequest, connect, clearSSHConnectRequest]);
+  }, [sshConnectRequest, activePanel, connect, clearSSHConnectRequest]);
 
   const closeInstance = (id: string) => {
     cleanupRef.current.get(id)?.();
@@ -226,8 +230,7 @@ export function SSHTerminalPanel() {
     }
   };
 
-  if (activePanel !== "ssh") return null;
-
+  // 隐藏时也照常渲染：xterm 挂在下面的节点上，返回 null 会让已打开的终端丢失画面
   return (
     <div className={`flex flex-col h-full ${isDark ? "bg-slate-950" : "bg-slate-50"}`}>
       <div className={`flex items-center px-2 py-1 gap-0.5 shrink-0 border-b ${

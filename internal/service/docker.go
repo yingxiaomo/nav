@@ -33,6 +33,15 @@ func NewDockerService() (*DockerService, error) {
 	if err != nil {
 		return nil, fmt.Errorf("创建 Docker 流客户端失败: %w", err)
 	}
+	// 启动时探活：创建客户端本身不连 socket，没挂载或 daemon 不可达时也会"成功"，
+	// 结果快照器每 10 秒告警、接口返回 502 原始拨号错误，调用方的 503 提示分支永远走不到
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, err := dockerGetRaw(ctx, cli, "/_ping")
+	if err != nil {
+		return nil, fmt.Errorf("连接 Docker 守护进程失败: %w", err)
+	}
+	body.Close()
 	return &DockerService{cli: cli, streamCli: streamCli}, nil
 }
 

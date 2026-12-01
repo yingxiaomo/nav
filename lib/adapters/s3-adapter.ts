@@ -31,16 +31,16 @@ export class S3Adapter implements StorageAdapter {
   }
 
   async load(): Promise<DataSchema | null> {
-    if (!this.config.endpoint) return null;
+    if (!this.config.endpoint) throw new Error("S3 配置不完整");
     try {
       const command = new GetObjectCommand({ Bucket: this.config.bucket, Key: this.config.key });
       const response = await this.client.send(command);
       const content = await response.Body?.transformToString();
       return content ? JSON.parse(content) as DataSchema : null;
     } catch (error: unknown) {
+      // 对象不存在才算没有数据（保存时会创建）；其它失败必须抛出
       if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'NoSuchKey') return null;
-      console.warn("S3 load error:", error);
-      return null;
+      throw error;
     }
   }
 

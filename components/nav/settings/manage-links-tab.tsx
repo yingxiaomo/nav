@@ -34,7 +34,8 @@ const getChildren = (item: Category | LinkItem): (Category | LinkItem)[] | undef
 
 const setChildren = (item: Category | LinkItem, children: (Category | LinkItem)[]) => {
   if ('links' in item) (item as Category).links = children as LinkItem[];
-  else if ('children' in item) (item as LinkItem).children = children as LinkItem[];
+  // 后端 children,omitempty 会省略空数组，空文件夹只能靠 type 识别
+  else if ((item as LinkItem).type === 'folder') (item as LinkItem).children = children as LinkItem[];
 };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -123,7 +124,7 @@ export function ManageLinksTab({ localData, setLocalData }: ManageLinksTabProps)
     const walk = (items: (Category | LinkItem)[], level: number) => {
       for (const item of items) {
         if (item.id === excludeId) continue;
-        if ('links' in item || 'children' in item) {
+        if ('links' in item || (item as LinkItem).type === 'folder') {
           opts.push({ id: item.id, title: item.title, level });
           const ch = getChildren(item);
           if (ch) walk(ch, level + 1);

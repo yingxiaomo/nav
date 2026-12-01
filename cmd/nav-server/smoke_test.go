@@ -26,11 +26,247 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/YingXiaoMo/nav/internal/db"
 )
 
 const smokePass = "SmokePass123"
+
+func TestServeWaitsForInflightRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := &http.Server{Addr: addr, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		_, _ = io.WriteString(w, "finished")
+	})}
+	defer server.Close()
+	returned := make(chan error, 1)
+	go func() { returned <- serve(ctx, server) }()
+	response := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 3 * time.Second}
+		defer client.CloseIdleConnections()
+		for range 100 {
+			resp, err := client.Get("http://" + addr)
+			if err != nil {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err == nil && string(body) != "finished" {
+				err = fmt.Errorf("response = %q", body)
+			}
+			response <- err
+			return
+		}
+		response <- fmt.Errorf("server never accepted request")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not start")
+	}
+	cancel()
+	select {
+	case err := <-returned:
+		t.Fatalf("serve returned before active request finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-response:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("active response did not finish")
+	}
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
+func TestRunListenFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, Config{Port: listener.Addr().(*net.TCPAddr).Port, DBPath: filepath.Join(dir, "nav.db"), UploadDir: filepath.Join(dir, "uploads"), DataDir: dir})
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("occupied listener unexpectedly succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("listen failure did not clean up and return")
+	}
+}
+
+// serveForTest 用生产 serve() 在空闲端口上启动 handler；shutdown 模拟 SIGTERM。
+func serveForTest(t *testing.T, h http.Handler) (addr string, shutdown context.CancelFunc, returned <-chan error) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr = l.Addr().String()
+	l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{Addr: addr, Handler: h}
+	errCh := make(chan error, 1)
+	go func() { errCh <- serve(ctx, srv) }()
+	t.Cleanup(func() { cancel(); _ = srv.Close() })
+	return addr, cancel, errCh
+}
+
+// getAsync 等服务就绪后发起 GET，返回响应体（失败时为错误说明）。
+func getAsync(addr, path string) <-chan string {
+	out := make(chan string, 1)
+	go func() {
+		client := &http.Client{Timeout: 5 * time.Second}
+		defer client.CloseIdleConnections()
+		for range 100 {
+			resp, err := client.Get("http://" + addr + path)
+			if err != nil {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			out <- string(b)
+			return
+		}
+		out <- "server never accepted request"
+	}()
+	return out
+}
+
+// 回归锁定：收到关闭信号后在途请求的上下文保持有效，写库事务能提交。
+// 历史问题：BaseContext 直接用信号上下文，SIGTERM 一到事务即被回滚。
+func TestServeKeepsInflightRequestContext(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "drain.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Exec(`CREATE TABLE t (x INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	addr, shutdown, returned := serveForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tx, err := database.BeginTx(r.Context(), nil)
+		if err == nil {
+			defer tx.Rollback()
+			_, err = tx.ExecContext(r.Context(), `INSERT INTO t VALUES (1)`)
+		}
+		close(entered)
+		<-release
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "committed")
+	}))
+	body := getAsync(addr, "/")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not start")
+	}
+	shutdown()
+	time.Sleep(100 * time.Millisecond) // 旧实现此刻上下文已取消、事务已被回滚
+	close(release)
+	select {
+	case got := <-body:
+		if got != "committed" {
+			t.Fatalf("在途事务应提交成功, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("active response did not finish")
+	}
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+	var n int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("已提交的数据应落库: n=%d err=%v", n, err)
+	}
+}
+
+// 回归锁定：长连接（SSE 日志流、WebSocket 终端）在关闭开始时即被取消，
+// 不把 Shutdown 拖到 15s 超时；普通在途请求不受影响（见上一个用例）。
+func TestServeCancelsStreamsAtShutdownStart(t *testing.T) {
+	paths := []string{"/api/v1/admin/docker/logs/demo", "/api/v1/ws/ssh"}
+	entered := make(chan string, len(paths))
+	addr, shutdown, returned := serveForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- r.URL.Path:
+		default:
+		}
+		<-r.Context().Done() // follow 日志流 / 终端会话：只在上下文取消时结束
+	}))
+	for _, p := range paths {
+		getAsync(addr, p)
+	}
+	for range paths {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream request did not start")
+		}
+	}
+	shutdown()
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("长连接未在关闭开始时取消，Shutdown 被拖住")
+	}
+}
+
+// 写超时须长于处理器内部最长超时（SSH exec / LLM 均为 30s），否则超时错误发不出去
+func TestWriteTimeoutExceedsHandlerTimeouts(t *testing.T) {
+	if writeTimeout <= 30*time.Second {
+		t.Fatalf("writeTimeout=%v 必须大于处理器内部的 30s 超时", writeTimeout)
+	}
+}
 
 func TestSmoke(t *testing.T) {
 	base := startTestServer(t)

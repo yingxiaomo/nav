@@ -1,6 +1,7 @@
 // 监控面板共享类型和工具函数
 // 合并自 components/features/monitor-types.ts 和 components/admin/admin-tabs.tsx
 
+// 非 Linux 后端对不支持的指标一律返回 -1
 export interface SystemInfo {
   cpu: { usage: number; cores: number };
   memory: { total: number; used: number; usedPercent: number };
@@ -55,8 +56,12 @@ export interface ConfirmState {
   onConfirm: () => void;
 }
 
+/** 指标数值加单位；负值（-1 = 后端不支持）显示为"—" */
+export const metricStr = (v: number | undefined, unit = '') => (v == null || v < 0 ? '—' : `${v}${unit}`);
+
 /** 格式化秒数为中文时长字符串 */
 export const uptimeStr = (s: number) => {
+  if (s < 0) return '—';
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600),
         m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
   return `${d}天${h}时${m}分${sec}秒`;

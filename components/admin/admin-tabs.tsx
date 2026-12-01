@@ -31,8 +31,10 @@ export const API = '/api/v1';
 export async function req<T = Record<string, unknown>>(method: string, path: string, body?: unknown): Promise<{ ok: boolean; status: number; data: T }> {
   const res = await request<T>(null, path, { method, body });
   if (res.ok) return { ok: true, status: res.status, data: res.data };
-  const errBody = res.data as { error?: string } | undefined;
-  const fallback = ((errBody?.error ? errBody : { error: '无法连接后端' }) ?? { error: '无法连接后端' }) as T;
+  const errBody = (res.data ?? {}) as { error?: string; message?: string };
+  // 后端 error 是英文状态文本、message 才是中文说明；调用方都读 data.error，故把 message 优先填进 error
+  const error = errBody.message || errBody.error;
+  const fallback = (error ? { ...errBody, error } : { error: '无法连接后端' }) as T;
   return { ok: false, status: res.status, data: fallback };
 }
 

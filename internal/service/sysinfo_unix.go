@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux
 
 package service
 
@@ -39,15 +39,10 @@ func startCPUSampler() {
 			hasPrev := false
 			for {
 				if cur, err := readCPUSample(); err == nil {
-					if hasPrev && cur.total > prev.total {
-						idleDelta := float64(cur.idle - prev.idle)
-						totalDelta := float64(cur.total - prev.total)
-						if totalDelta > 0 {
-							pct := int(math.Round((1 - idleDelta/totalDelta) * 100))
-							cpuUsageMu.Lock()
-							cpuUsagePct = pct
-							cpuUsageMu.Unlock()
-						}
+					if pct, ok := cpuBusyPct(prev, cur); hasPrev && ok {
+						cpuUsageMu.Lock()
+						cpuUsagePct = pct
+						cpuUsageMu.Unlock()
 					}
 					prev = cur
 					hasPrev = true
@@ -56,6 +51,20 @@ func startCPUSampler() {
 			}
 		}()
 	})
+}
+
+// cpuBusyPct 由相邻两次采样算出 0-100 的使用率；total 没增长时返回 false。
+// iowait 计数会回退，idle 增量为负时按 0 处理，否则 uint64 相减回绕成巨大值。
+func cpuBusyPct(prev, cur cpuSample) (int, bool) {
+	if cur.total <= prev.total {
+		return 0, false
+	}
+	var idleDelta uint64
+	if cur.idle > prev.idle {
+		idleDelta = cur.idle - prev.idle
+	}
+	pct := int(math.Round((1 - float64(idleDelta)/float64(cur.total-prev.total)) * 100))
+	return min(max(pct, 0), 100), true
 }
 
 // readCPUSample reads the current CPU times from /proc/stat.

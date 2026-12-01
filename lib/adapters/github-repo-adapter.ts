@@ -15,20 +15,19 @@ export class GithubRepoAdapter implements StorageAdapter {
 
   async load(): Promise<DataSchema | null> {
     const { token, owner, repo, branch, path } = this.config;
-    if (!token || !owner || !repo) return null;
+    if (!token || !owner || !repo) throw new Error("GitHub 配置不完整");
     try {
       const octokit = new Octokit({ auth: token });
       const response = await octokit.repos.getContent({ owner, repo, path, ref: branch });
-      if (Array.isArray(response.data)) throw new Error("Path is a directory");
-      if ('content' in response.data) {
-        const content = atob(response.data.content);
-        const bytes = Uint8Array.from(content, c => c.charCodeAt(0));
-        return JSON.parse(new TextDecoder().decode(bytes)) as DataSchema;
-      }
-      return null;
+      if (Array.isArray(response.data) || !('content' in response.data)) throw new Error("配置的路径不是文件");
+      const content = atob(response.data.content);
+      const bytes = Uint8Array.from(content, c => c.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes)) as DataSchema;
     } catch (error) {
-      console.warn("Github load error:", error);
-      return null;
+      // 只有 404 表示文件还不存在（保存时会创建）；限流、鉴权、网络、解析失败都要抛出，
+      // 否则调用方会把它当成"云端为空"，用本地旧缓存覆盖云端
+      if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) return null;
+      throw error;
     }
   }
 

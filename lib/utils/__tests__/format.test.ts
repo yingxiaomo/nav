@@ -54,4 +54,7 @@ describe("formatFileSize", () => {
   it("应截断到超大值", () => {
     expect(formatFileSize(1099511627776)).toBe("1.0 TB");
   });
+  it("负值（-1 = 后端不支持）应显示为 —", () => {
+    expect(formatFileSize(-1)).toBe("—");
+  });
 });

@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/YingXiaoMo/nav/internal/db/queries"
 	"github.com/YingXiaoMo/nav/internal/model"
 	"github.com/YingXiaoMo/nav/internal/remote"
 	"github.com/YingXiaoMo/nav/internal/service"
@@ -54,7 +56,11 @@ func (h *CmdHandler) HandleTG(fromID, userID string, seq uint64, cmd string, arg
 		}
 		return "已取消待确认的操作"
 	case "/uptime":
-		return fmt.Sprintf("运行 %d 秒", service.GetSystemInfo().Uptime)
+		// 非 Linux 平台 sysinfo 用 -1 表示不支持
+		if up := service.GetSystemInfo().Uptime; up >= 0 {
+			return fmt.Sprintf("运行 %d 秒", up)
+		}
+		return "运行时间不可用（当前平台不支持采集）"
 	default:
 		return "未知命令，发送 /help 查看"
 	}
@@ -222,45 +228,73 @@ func (h *CmdHandler) handleOrganize() string {
 		return "暂无书签"
 	}
 	var sb strings.Builder
-	sb.WriteString("将以下书签归类到合适的分类中，返回JSON数组，每个元素包含category和bookmarks字段。只返回JSON：")
-	for _, b := range bks {
-		sb.WriteString(fmt.Sprintf("\n%s - %s", b.title, b.url))
+	// 只让模型返回序号：逐条复述标题和 URL 时，几十条书签就会撑爆输出上限被截断
+	sb.WriteString(`把下面的书签归入合适的分类。只返回 JSON 数组，不要解释，格式：[{"category":"分类名","items":[序号,...]}]。只能使用下面列出的序号，每个序号最多出现一次。`)
+	for i, b := range bks {
+		sb.WriteString(fmt.Sprintf("\n%d. %s - %s", i+1, b.title, b.url))
 	}
-	resp, err := CallLLM(h.LLM, sb.String())
+	resp, err := chatOnce(h.LLM, "你是书签整理助手，只输出符合要求的 JSON。", sb.String(), min(4000, 500+10*len(bks)))
 	if err != nil {
 		return "AI 失败: " + err.Error()
 	}
 	var cats []struct {
-		Category  string                        `json:"category"`
-		Bookmarks []struct{ Title, URL string } `json:"bookmarks"`
+		Category string        `json:"category"`
+		Items    []json.Number `json:"items"` // 兼容模型把序号写成字符串
 	}
-	if err := json.Unmarshal([]byte(resp), &cats); err != nil {
+	if err := json.Unmarshal([]byte(stripCodeFence(resp)), &cats); err != nil {
 		return "AI 格式有误:\n" + resp
 	}
+	used := make(map[int]bool)
 	var result strings.Builder
 	result.WriteString("整理完成：")
 	for _, cat := range cats {
-		if cat.Category == "" || len(cat.Bookmarks) == 0 {
+		if cat.Category == "" || len(cat.Items) == 0 {
 			continue
 		}
 		catID := model.NewID()
 		now := model.Now()
 		var existing string
-		if err := h.DB.QueryRow("SELECT id FROM categories WHERE title=?", cat.Category).Scan(&existing); err == nil {
+		err := h.DB.QueryRow("SELECT id FROM categories WHERE title=?", cat.Category).Scan(&existing)
+		switch err {
+		case nil:
 			catID = existing
-		} else {
-			h.DB.Exec("INSERT INTO categories (id,title,icon,\"order\",created_at) VALUES (?,?,?,?,?)", catID, cat.Category, "Folder", 0, now)
+		case sql.ErrNoRows:
+			if _, err := h.DB.Exec("INSERT INTO categories (id,title,icon,\"order\",created_at) VALUES (?,?,?,?,?)", catID, cat.Category, "Folder", 0, now); err != nil {
+				return "创建分类失败"
+			}
+		default:
+			return "读取分类失败"
 		}
 		matched := 0
-		for _, bm := range cat.Bookmarks {
-			for _, b := range bks {
-				if b.url == bm.URL {
-					h.DB.Exec("UPDATE bookmarks SET category_id=? WHERE id=?", catID, b.id)
-					matched++
-					break
-				}
+		for _, item := range cat.Items {
+			n, err := item.Int64()
+			if err != nil || n < 1 || n > int64(len(bks)) || used[int(n)] {
+				continue
+			}
+			used[int(n)] = true
+			current, err := queries.GetBookmark(context.Background(), h.DB, bks[n-1].id)
+			if err != nil {
+				return "读取书签失败"
+			}
+			if current == nil {
+				continue
+			}
+			if current.CategoryID == catID {
+				matched++
+				continue
+			}
+			_, err = queries.UpdateBookmark(context.Background(), h.DB, current.ID, model.BookmarkInput{
+				CategoryID: catID, Title: current.Title, URL: current.URL, Icon: current.Icon,
+				Description: current.Description, Order: current.Order, ParentID: current.ParentID,
+				IsFolder: current.IsFolder == 1,
+			})
+			if err == nil {
+				matched++
+			} else if !errors.Is(err, queries.ErrBookmarkHasChildren) {
+				return "更新书签失败"
 			}
 		}
+
 		result.WriteString(fmt.Sprintf("\n %s (%d个)", cat.Category, matched))
 	}
 	return result.String()

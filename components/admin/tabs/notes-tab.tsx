@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { req, API, NoteItem, ConfirmState } from '../admin-tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Plus, Pencil, Trash2, Check, X, FileText } from 'lucide-react';
+import { toast } from 'sonner';
 
 export default function NotesTab({ showConfirm }: { showConfirm: (opts: Omit<ConfirmState, 'open'>) => void }) {
   const [notes, setNotes] = useState<NoteItem[]>([]);
@@ -24,7 +25,8 @@ export default function NotesTab({ showConfirm }: { showConfirm: (opts: Omit<Con
 
   const addNote = async () => {
     if (!newTitle.trim()) return;
-    await req('POST', `${API}/notes`, { title: newTitle.trim(), content: newContent.trim() });
+    const { ok, data } = await req<{ error?: string }>('POST', `${API}/notes`, { title: newTitle.trim(), content: newContent.trim() });
+    if (!ok) { toast.error(data.error || '添加失败'); return; }
     setNewTitle(''); setNewContent('');
     load();
   };
@@ -35,7 +37,8 @@ export default function NotesTab({ showConfirm }: { showConfirm: (opts: Omit<Con
       description: '确定删除此笔记？',
       variant: 'destructive',
       onConfirm: async () => {
-        await req('DELETE', `${API}/notes/${id}`);
+        const { ok, data } = await req<{ error?: string }>('DELETE', `${API}/notes/${id}`);
+        if (!ok) { toast.error(data.error || '删除失败'); return; }
         load();
       },
     });
@@ -43,7 +46,8 @@ export default function NotesTab({ showConfirm }: { showConfirm: (opts: Omit<Con
 
   const saveNote = async (id: string) => {
     if (!editTitle.trim()) return;
-    await req('PUT', `${API}/notes/${id}`, { title: editTitle.trim(), content: editContent.trim() });
+    const { ok, data } = await req<{ error?: string }>('PUT', `${API}/notes/${id}`, { title: editTitle.trim(), content: editContent.trim() });
+    if (!ok) { toast.error(data.error || '保存失败'); return; }
     setEditing(null);
     load();
   };

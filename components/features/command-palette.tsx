@@ -20,11 +20,20 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
   const [groups, setGroups] = useState<{ label: string; items: GroupItem[] }[]>([]);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const COMMANDS = useMemo(() => getAllCommands(), []);
 
   const setLoadingWrap = (v: boolean) => setLoading(v);
   const closePalette = () => setCommandPaletteOpen(false);
+
+  // 面板关闭或卸载时中止仍在进行的命令请求（如 /docker logs 的日志流）
+  useEffect(() => {
+    if (!isCommandPaletteOpen) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return () => controller.abort();
+  }, [isCommandPaletteOpen]);
 
   const executeCommand = async (cmd: string, args: string[]) => {
     const entry = getCommand(cmd);
@@ -35,7 +44,7 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
     setLoading(true);
     try {
       await entry.handler(args, {
-        setGroups, setLoading: setLoadingWrap, closePalette,
+        setGroups, setLoading: setLoadingWrap, closePalette, signal: abortRef.current?.signal,
       });
     } catch {
       toast.error("命令执行失败");
@@ -65,7 +74,7 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
     const hits = allBookmarks.filter(b => b.title.toLowerCase().includes(q) || b.url?.toLowerCase().includes(q)).slice(0, 15);
     return hits.length > 0
       ? [{ label: `书签 (${hits.length})`, items: hits.map(b => ({ id: b.id, title: b.title, description: b.url, url: b.url })) }]
-      : [{ label: "没有找到", items: [{ id: "empty", title: "尝试 /search 进行全局搜索", description: "", prefix: "search" }] }];
+      : [];
   }, [isCommandPaletteOpen, query, allBookmarks, COMMANDS]);
 
   // 同步搜索结果显示
@@ -99,7 +108,12 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
 
   const selectItem = (item: GroupItem) => {
     if (item.url) { recordClick(item.id); onOpenLink(item.url); setCommandPaletteOpen(false); }
-    else if (item.prefix) { setQuery("/" + item.prefix + " "); }
+    else if (item.prefix && item.args) { executeCommand(item.prefix, item.args); }
+    else if (item.prefix) {
+      // 输入框已是「/命令」时再选中即无参执行（/stats、/monitor、/wol 列表等），否则只能反复改写输入框
+      if (query.trim() === "/" + item.prefix) { executeCommand(item.prefix, []); return; }
+      setQuery("/" + item.prefix + " ");
+    }
     else if (item.title && !item.prefix) {
       if (item.dockerName) {
         setQuery("/docker " + item.dockerName + " ");
@@ -118,13 +132,14 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
         setQuery("/ssh " + item.alias.name + " ");
         return;
       }
-      setQuery("/docker " + item.title + " ");
-      setTimeout(() => inputRef.current?.focus(), 0);
+      // 其余条目（AI 回答、日志、命令输出）只做展示，选中不做任何事：原先兜底改写成
+      // /docker <标题>，标题首词恰好是 start/stop/restart 时再按回车就会真的操作容器
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") { setCommandPaletteOpen(false); return; }
+    // 阻止冒泡到 window 上的全局 Esc，否则它会接着把下面的面板也关掉
+    if (e.key === "Escape") { e.stopPropagation(); setCommandPaletteOpen(false); return; }
     if (e.key === "ArrowDown") { e.preventDefault(); setActiveIndex(i => Math.min(i + 1, flatItems.length - 1)); }
     if (e.key === "ArrowUp") { e.preventDefault(); setActiveIndex(i => Math.max(i - 1, 0)); }
     if (e.key === "Enter") {
@@ -160,7 +175,7 @@ export function CommandPalette({ allBookmarks, onOpenLink }: CommandPaletteProps
                         {item.url ? "🔗" : item.prefix === "docker" ? "📦" : item.prefix === "ssh" ? "🔌" : item.prefix === "ai" ? "🤖" : ">"}
                       </span>
                       <div className="flex-1 min-w-0">
-                        <div className="text-sm font-medium truncate">{item.title}</div>
+                        <div className={`text-sm font-medium ${item.multiline ? "whitespace-pre-wrap break-words" : "truncate"}`}>{item.title}</div>
                         {item.description && <div className="text-xs text-muted-foreground/60 truncate">{item.description}</div>}
                       </div>
                     </button>

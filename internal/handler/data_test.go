@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/YingXiaoMo/nav/internal/db"
@@ -250,6 +251,204 @@ func TestPutData_NestedFolderRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPutData_IncrementalAndExplicitDeletes(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		payload                             string
+		categories, bookmarks, todos, notes int
+	}{
+		{"omitted", `{"settings":{"title":"new"}}`, 2, 3, 2, 2},
+		{"null", `{"categories":null,"todos":null,"notes":null}`, 2, 3, 2, 2},
+		{"partial", `{"categories":[{"id":"a","title":"updated","links":[]}],"todos":[{"id":"ta","text":"updated"}],"notes":[{"id":"na","title":"updated"}]}`, 2, 2, 2, 2},
+		{"empty arrays upsert nothing", `{"categories":[],"todos":[],"notes":[]}`, 2, 3, 2, 2},
+		{"links omitted keeps bookmarks", `{"categories":[{"id":"b","title":"B2"}]}`, 2, 3, 2, 2},
+		{"links null keeps bookmarks", `{"categories":[{"id":"b","title":"B2","links":null}]}`, 2, 3, 2, 2},
+		{"explicit deletes only", `{"deletedCategoryIds":["b","b","missing"],"deletedTodoIds":["tb"],"deletedNoteIds":["nb"]}`, 1, 1, 1, 1},
+		{"deletes and updates", `{"deletedCategoryIds":["b"],"deletedTodoIds":["tb"],"deletedNoteIds":["nb"],"categories":[{"id":"a","title":"updated","links":[]}],"todos":[{"id":"ta","text":"updated"}],"notes":[{"id":"na","title":"updated"}]}`, 1, 0, 1, 1},
+		{"empty deleted ids", `{"deletedCategoryIds":[],"deletedTodoIds":[],"deletedNoteIds":[]}`, 2, 3, 2, 2},
+		{"delete all explicitly", `{"deletedCategoryIds":["a","b"],"deletedTodoIds":["ta","tb"],"deletedNoteIds":["na","nb"]}`, 0, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupHandler(t)
+			seed := `{"categories":[{"id":"a","title":"A","links":[{"id":"la","title":"A","url":"https://a.test"}]},{"id":"b","title":"B","links":[{"id":"folder","title":"B","type":"folder","children":[{"id":"lb","title":"B","url":"https://b.test"}]}]}],"todos":[{"id":"ta","text":"A"},{"id":"tb","text":"B"}],"notes":[{"id":"na","title":"A"},{"id":"nb","title":"B"}]}`
+			for _, payload := range []string{seed, tc.payload} {
+				rec := httptest.NewRecorder()
+				h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+			for table, want := range map[string]int{"categories": tc.categories, "bookmarks": tc.bookmarks, "todos": tc.todos, "notes": tc.notes} {
+				var count int
+				if err := h.DB.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != want {
+					t.Errorf("%s count = %d, want %d", table, count, want)
+				}
+			}
+			if tc.todos > 0 {
+				var text, title string
+				if err := h.DB.QueryRow(`SELECT text FROM todos WHERE id='ta'`).Scan(&text); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.DB.QueryRow(`SELECT title FROM notes WHERE id='na'`).Scan(&title); err != nil {
+					t.Fatal(err)
+				}
+				want := "A"
+				if tc.name == "partial" || tc.name == "deletes and updates" {
+					want = "updated"
+				}
+				if text != want || title != want {
+					t.Fatalf("surviving todo/note = %q/%q, want %q", text, title, want)
+				}
+			}
+		})
+	}
+}
+
+func TestPutData_CrossCategoryMoveBothOrders(t *testing.T) {
+	for _, destinationFirst := range []bool{true, false} {
+		name := "source first"
+		if destinationFirst {
+			name = "destination first"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := setupHandler(t)
+			moved := model.LinkItem{ID: "folder", Title: "Folder", Type: "folder", Children: []model.LinkItem{
+				{ID: "nested", Title: "Nested", Type: "folder", Children: []model.LinkItem{{ID: "leaf", Title: "Leaf", URL: "https://leaf.test"}}},
+			}}
+			stayed := model.LinkItem{ID: "stayed", Title: "Stayed", URL: "https://stay.test"}
+			untouched := categoryImport{ID: "c", Title: "Untouched", Links: []model.LinkItem{{ID: "untouched", Title: "Untouched", URL: "https://untouched.test"}}}
+			seed := dataImport{Categories: []categoryImport{{ID: "a", Title: "Source", Links: []model.LinkItem{moved}}, {ID: "b", Title: "Target", Links: []model.LinkItem{stayed}}, untouched}}
+			source := categoryImport{ID: "a", Title: "Source", Links: []model.LinkItem{}}
+			target := categoryImport{ID: "b", Title: "Target", Links: []model.LinkItem{moved, stayed}}
+			categories := []categoryImport{source, target}
+			if destinationFirst {
+				categories = []categoryImport{target, source}
+			}
+			for _, input := range []dataImport{seed, {Categories: categories}} {
+				raw, err := json.Marshal(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader(raw)))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+			bookmarks, err := queries.GetAllBookmarks(context.Background(), h.DB, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(bookmarks) != 5 {
+				t.Fatalf("got %d bookmarks, want 5", len(bookmarks))
+			}
+			for _, bm := range bookmarks {
+				wantCategory, wantParent := "b", ""
+				switch bm.ID {
+				case "nested":
+					wantParent = "folder"
+				case "leaf":
+					wantParent = "nested"
+				case "untouched":
+					wantCategory = "c"
+				}
+				if bm.CategoryID != wantCategory || bm.ParentID != wantParent {
+					t.Errorf("%s category/parent = %s/%s, want %s/%s", bm.ID, bm.CategoryID, bm.ParentID, wantCategory, wantParent)
+				}
+			}
+		})
+	}
+}
+
+func TestPutData_ExplicitDeletesRollbackOnFailure(t *testing.T) {
+	h := setupHandler(t)
+	for _, query := range []string{
+		`INSERT INTO categories (id,title,icon,"order",created_at) VALUES ('keep','Keep','',0,1),('delete','Delete','',1,1)`,
+		`INSERT INTO bookmarks (id,category_id,title,url,icon,"order",created_at) VALUES ('original','keep','Original','https://original.test','',0,1),('child','delete','Child','https://child.test','',0,1)`,
+		`INSERT INTO todos (id,text,completed,created_at) VALUES ('todo','Keep',0,1)`,
+		`INSERT INTO notes (id,title,content,updated_at) VALUES ('note','Keep','Content',1)`,
+		`CREATE TRIGGER reject_settings BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT, 'test failure'); END`,
+	} {
+		if _, err := h.DB.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := `{"deletedCategoryIds":["delete"],"deletedTodoIds":["todo"],"deletedNoteIds":["note"],"categories":[{"id":"keep","title":"Changed","links":[]}],"settings":{"title":"fail"}}`
+	rec := httptest.NewRecorder()
+	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for table, want := range map[string]int{"categories": 2, "bookmarks": 2, "todos": 1, "notes": 1} {
+		var count int
+		if err := h.DB.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != want {
+			t.Errorf("rollback: %s count = %d, want %d", table, count, want)
+		}
+	}
+	var title string
+	if err := h.DB.QueryRow(`SELECT title FROM categories WHERE id='keep'`).Scan(&title); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Keep" {
+		t.Fatalf("category update was not rolled back: %s", title)
+	}
+}
+
+func TestPutData_PinnedLinksPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload, want string
+	}{
+		{"omitted preserves", `{"settings":{"title":"new"}}`, `[{"id":"old","title":"Old","url":"https://old.test"}]`},
+		{"null preserves", `{"pinnedLinks":null}`, `[{"id":"old","title":"Old","url":"https://old.test"}]`},
+		{"empty clears", `{"pinnedLinks":[]}`, `[]`},
+		{"values replace", `{"pinnedLinks":[{"id":"new","title":"New","url":"https://new.test"}]}`, `[{"id":"new","title":"New","url":"https://new.test"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupHandler(t)
+			if _, err := h.DB.Exec(`INSERT INTO settings (key,value) VALUES ('pinnedLinks', '[{"id":"old","title":"Old","url":"https://old.test"}]')`); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(tc.payload)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
+			}
+			var got string
+			if err := h.DB.QueryRow(`SELECT value FROM settings WHERE key='pinnedLinks'`).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("pinnedLinks = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPutData_InvalidPinnedLinks(t *testing.T) {
+	h := setupHandler(t)
+	if _, err := h.DB.Exec(`INSERT INTO settings (key,value) VALUES ('pinnedLinks', '[]')`); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(`{"pinnedLinks":{"bad":true}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("got %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	var got string
+	if err := h.DB.QueryRow(`SELECT value FROM settings WHERE key='pinnedLinks'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != `[]` {
+		t.Fatalf("invalid request changed pinnedLinks to %s", got)
+	}
+}
+
 func TestPutData_InvalidJSON(t *testing.T) {
 	h := setupHandler(t)
 
@@ -304,5 +503,145 @@ func TestGetData_HidesNotesTodosForAnonymous(t *testing.T) {
 	}
 	if len(authed.Notes) != 1 || len(authed.Todos) != 1 {
 		t.Errorf("登录后应完整下发, got notes=%d todos=%d", len(authed.Notes), len(authed.Todos))
+	}
+}
+
+// 书签当前所在分类不在 payload 里（如 TG /organize 移走）或 payload 内 id 重复时，曾因主键冲突整次 500 回滚；
+// 删除被移动的文件夹也不能经 parent_id 级联删掉其它分类里、payload 未提及的子项。
+func TestPutData_BookmarkIDConflicts(t *testing.T) {
+	h := setupHandler(t)
+	for _, query := range []string{
+		`INSERT INTO categories (id,title,icon,"order",created_at) VALUES ('a','A','',0,1),('b','B','',1,1),('c','C','',2,1)`,
+		`INSERT INTO bookmarks (id,category_id,parent_id,title,url,icon,"order",created_at,is_folder) VALUES ('f','c',NULL,'F','','',0,1,1),('u','c',NULL,'U','https://u.test','',1,1,0),('l','b',NULL,'L','https://l.test','',0,1,0)`,
+		`INSERT INTO bookmarks (id,category_id,parent_id,title,url,icon,"order",created_at,is_folder) VALUES ('k1','c','f','K1','https://k1.test','',0,1,0),('k2','c','f','K2','https://k2.test','',1,1,0)`,
+	} {
+		if _, err := h.DB.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 旧标签页不知道分类 c：仍把 f（只含 k1）放在 a 里，且 l 同时出现在 a 和 b。
+	payload := `{"categories":[{"id":"a","title":"A","links":[{"id":"f","title":"F","type":"folder","children":[{"id":"k1","title":"K1","url":"https://k1.test"}]},{"id":"l","title":"L","url":"https://l.test"}]},{"id":"b","title":"B","links":[{"id":"l","title":"L","url":"https://l.test"}]}]}`
+	rec := httptest.NewRecorder()
+	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
+	}
+	bookmarks, err := queries.GetAllBookmarks(context.Background(), h.DB, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, bm := range bookmarks {
+		id := bm.ID
+		if bm.CategoryID == "b" && id != "l" {
+			id = "copy" // 重复出现的 l 换新 id 保存
+		}
+		got[id] = bm.CategoryID + "/" + bm.ParentID
+	}
+	want := map[string]string{"f": "a/", "k1": "a/f", "l": "a/", "copy": "b/", "k2": "c/", "u": "c/"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("category/parent = %v, want %v", got, want)
+	}
+}
+
+// created_at 即导出的 updatedAt：upsert 不更新它时，保存后重新拉取总比本地旧，"请点击保存"反复出现。
+func TestPutData_CategoryUpdatedAtPersisted(t *testing.T) {
+	h := setupHandler(t)
+	for _, payload := range []string{
+		`{"categories":[{"id":"c","title":"Old","updatedAt":100}]}`,
+		`{"categories":[{"id":"c","title":"New","updatedAt":200}]}`,
+	} {
+		rec := httptest.NewRecorder()
+		h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.GetData()(rec, httptest.NewRequest("GET", "/api/v1/data", nil))
+	var out dataExport
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Categories) != 1 || out.Categories[0].Title != "New" || out.Categories[0].UpdatedAt != 200 {
+		t.Fatalf("categories = %+v, want New@200", out.Categories)
+	}
+}
+
+// 登录后 todos/notes 为空也输出 []，匿名时两个键都省略。
+func TestGetData_TodosNotesKeys(t *testing.T) {
+	h := setupHandler(t)
+	if _, err := h.DB.Exec(`INSERT INTO settings (key, value) VALUES ('session_secret', 'test-secret')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, loggedIn := range []bool{false, true} {
+		req := httptest.NewRequest("GET", "/api/v1/data", nil)
+		if loggedIn {
+			req.AddCookie(&http.Cookie{Name: session.CookieName, Value: session.Sign("u1", "test-secret")})
+		}
+		rec := httptest.NewRecorder()
+		h.GetData()(rec, req)
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"todos", "notes"} {
+			got, present := raw[key]
+			if (loggedIn && string(got) != "[]") || (!loggedIn && present) {
+				t.Errorf("loggedIn=%v: %s = %s (present=%v)", loggedIn, key, got, present)
+			}
+		}
+	}
+}
+
+// 旧 Node 后端写入的 icon=NULL 曾让 GET /data 与备份导出 500；启动迁移需把它们改成空串。
+func TestMigrate_LegacyNullIconReadable(t *testing.T) {
+	h := setupHandler(t)
+	for _, query := range []string{
+		`INSERT INTO categories (id,title,icon,"order",created_at) VALUES ('c','C',NULL,0,1)`,
+		`INSERT INTO bookmarks (id,category_id,title,url,icon,"order",created_at) VALUES ('b','c','B','https://b.test',NULL,0,1)`,
+	} {
+		if _, err := h.DB.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Migrate(h.DB); err != nil {
+		t.Fatal(err)
+	}
+	for name, handler := range map[string]http.HandlerFunc{"GET /data": h.GetData(), "GET /admin/backup": h.ExportBackup()} {
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest("GET", "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: %d: %s", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// 旧版改文件夹分类只改了文件夹本身：子树留在原分类，GetData 看不到，下次整体保存还会被删掉。
+func TestMigrate_AlignsSubtreeCategories(t *testing.T) {
+	h := setupHandler(t)
+	for _, query := range []string{
+		`INSERT INTO categories (id,title,icon,"order",created_at) VALUES ('a','A','',0,1),('b','B','',1,1)`,
+		`INSERT INTO bookmarks (id,category_id,parent_id,title,url,icon,"order",created_at,is_folder) VALUES ('f','a',NULL,'F','','',0,1,1),('stay','b',NULL,'Stay','https://stay.test','',1,1,0)`,
+		`INSERT INTO bookmarks (id,category_id,parent_id,title,url,icon,"order",created_at,is_folder) VALUES ('sub','b','f','Sub','','',0,1,1)`,
+		`INSERT INTO bookmarks (id,category_id,parent_id,title,url,icon,"order",created_at,is_folder) VALUES ('leaf','b','sub','Leaf','https://leaf.test','',0,1,0)`,
+	} {
+		if _, err := h.DB.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Migrate(h.DB); err != nil {
+		t.Fatal(err)
+	}
+	bookmarks, err := queries.GetAllBookmarks(context.Background(), h.DB, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, bm := range bookmarks {
+		got[bm.ID] = bm.CategoryID
+	}
+	if want := map[string]string{"f": "a", "sub": "a", "leaf": "a", "stay": "b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("categories = %v, want %v", got, want)
 	}
 }

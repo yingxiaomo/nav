@@ -6,6 +6,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { req, API, ConfirmState, ProgressBar, ft } from '../admin-tabs';
 import { formatFileSize } from '@/lib/utils/format';
 import type { SystemInfo, CheckResult, MonitorData } from '@/lib/types/monitor';
+import { metricStr } from '@/lib/types/monitor';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import {
   Plus, Trash2, Check, X, Search, Upload, ExternalLink,
@@ -112,8 +113,8 @@ export default function MonitorTab({ showConfirm }: { showConfirm: (opts: Omit<C
               <span>CPU</span>
             </h3>
             <div className="mt-2">
-              <span className="text-primary text-3xl font-bold">{sys?.cpu?.usage || 0}%</span>
-              <span className="text-muted-foreground ml-2 text-xs">{sys?.cpu?.cores || '-'} 核</span>
+              <span className="text-primary text-3xl font-bold">{metricStr(sys?.cpu?.usage ?? 0, '%')}</span>
+              <span className="text-muted-foreground ml-2 text-xs">{metricStr(sys?.cpu?.cores, ' 核')}</span>
             </div>
           </CardContent>
         </Card>
@@ -124,8 +125,9 @@ export default function MonitorTab({ showConfirm }: { showConfirm: (opts: Omit<C
               <span>内存</span>
             </h3>
             <div className="mt-2">
-              <span className="text-xl font-semibold">{sys?.memory?.usedPercent || 0}%</span>
-              <ProgressBar percent={sys?.memory?.usedPercent || 0} />
+              <span className="text-xl font-semibold">{metricStr(sys?.memory?.usedPercent ?? 0, '%')}</span>
+              {/* -1 = 后端不支持：ProgressBar 会把负值画成满条并标 "-1%"，直接不画 */}
+              {(sys?.memory?.usedPercent ?? 0) >= 0 && <ProgressBar percent={sys?.memory?.usedPercent || 0} />}
               <span className="text-muted-foreground text-xs whitespace-nowrap">{formatFileSize(sys?.memory?.used)} / {formatFileSize(sys?.memory?.total)}</span>
             </div>
           </CardContent>
@@ -137,8 +139,8 @@ export default function MonitorTab({ showConfirm }: { showConfirm: (opts: Omit<C
               <span>磁盘</span>
             </h3>
             <div className="mt-2">
-              <span className="text-xl font-semibold">{sys?.disk?.usedPercent || 0}%</span>
-              <ProgressBar percent={sys?.disk?.usedPercent || 0} />
+              <span className="text-xl font-semibold">{metricStr(sys?.disk?.usedPercent ?? 0, '%')}</span>
+              {(sys?.disk?.usedPercent ?? 0) >= 0 && <ProgressBar percent={sys?.disk?.usedPercent || 0} />}
               <span className="text-muted-foreground text-xs whitespace-nowrap">{formatFileSize(sys?.disk?.used)} / {formatFileSize(sys?.disk?.total)}</span>
             </div>
           </CardContent>
@@ -150,7 +152,7 @@ export default function MonitorTab({ showConfirm }: { showConfirm: (opts: Omit<C
               <span>运行时间</span>
             </h3>
             <div className="mt-2">
-              <span className="text-xl font-semibold">{ft(sys?.uptime || 0)}</span>
+              <span className="text-xl font-semibold">{(sys?.uptime ?? 0) < 0 ? '—' : ft(sys?.uptime || 0)}</span>
             </div>
           </CardContent>
         </Card>

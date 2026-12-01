@@ -3,10 +3,10 @@ package handler
 import (
 	"log/slog"
 	"net/http"
-	"strconv"
 
 	"github.com/YingXiaoMo/nav/internal/model"
 	"github.com/YingXiaoMo/nav/internal/remote"
+	"github.com/YingXiaoMo/nav/internal/secret"
 )
 
 // SSHExecRequest SSH 执行请求
@@ -32,14 +32,16 @@ func (h *Handler) SSHExec() http.HandlerFunc {
 			return
 		}
 
-		port := req.Port
-		if port == 0 {
-			port = 22
+		pass, err := secret.Decrypt(req.Pass)
+		if err != nil {
+			model.RespondError(w, http.StatusBadRequest, "SSH 密码不可用，请检查服务端加密密钥")
+			return
 		}
-		addr := req.Host + ":" + strconv.Itoa(port)
+		addr := sshAddr(req.Host, req.Port)
 
 		exec := remote.NewSSHExec(h.HostKeys)
-		output, err := exec.ExecSSH(addr, req.User, req.Pass, req.Command)
+		output, err := exec.ExecSSHContext(r.Context(), addr, req.User, pass, req.Command)
+
 		if err != nil {
 			slog.Error("SSH 执行失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "SSH 执行失败: "+err.Error())

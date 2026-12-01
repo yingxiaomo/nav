@@ -31,18 +31,22 @@ export function AuthSetupDialog({ baseUrl }: Props) {
     setError('');
     try {
       // 1. 设置管理员账号（后端 setup 成功即自动签发会话，无需再单独登录）
-      const sr = await request<{ error?: string }>(baseUrl, '/api/v1/auth/setup', {
+      const sr = await request<{ error?: string; message?: string }>(baseUrl, '/api/v1/auth/setup', {
         method: 'POST', body: { username: username.trim(), password },
       });
       if (!sr.ok) {
-        setError(sr.data?.error || '设置失败');
+        // 错误体为 {error: 英文状态文本, message: 中文说明}，优先展示中文说明
+        setError(sr.data?.message || sr.data?.error || '设置失败');
         setBusy(false);
         return;
       }
-      // 2. 把前端数据同步到后端（避免刷新后红点）
+      // 2. 把前端数据同步到后端（避免刷新后红点）。PUT 只 upsert、不带 deleted*Ids，
+      // 不会删除后端数据；账号已建好，本地数据损坏也不能卡在弹窗里
       const localRaw = localStorage.getItem('clean-nav-local-data');
       if (localRaw) {
-        await apiWrite(baseUrl, '/api/v1/data', { method: 'PUT', body: JSON.parse(localRaw) });
+        try {
+          await apiWrite(baseUrl, '/api/v1/data', { method: 'PUT', body: JSON.parse(localRaw) });
+        } catch { /* 本地数据损坏则跳过同步 */ }
       }
 
       // 4. 刷新页面

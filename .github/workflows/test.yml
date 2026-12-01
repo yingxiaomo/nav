@@ -22,7 +22,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          # npm 10 (node 22 自带) 的 arborist 在无 lockfile 解析时会 edgesOut 崩溃，node 24 自带 npm 11
+          node-version: 24
       - run: npm install
       - run: npm run lint
       - run: npm test

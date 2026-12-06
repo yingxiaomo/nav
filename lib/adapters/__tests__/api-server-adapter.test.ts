@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiServerAdapter } from '../api-server-adapter';
+import { ApiServerAdapter, NavDataConflict } from '../api-server-adapter';
 import type { DataSchema } from '../../types/types';
 
 const data: DataSchema = {
@@ -14,15 +14,16 @@ describe('ApiServerAdapter.save', () => {
   it('sends deletion metadata, de-duplicates ids, and preserves an empty pinnedLinks array', async () => {
     vi.restoreAllMocks();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response('{"success":true}', { status: 200, headers: { 'content-type': 'application/json' } }),
+      new Response('{"success":true}', { status: 200, headers: { 'content-type': 'application/json', ETag: '"new"' } }),
     );
     const adapter = new ApiServerAdapter({ baseUrl: 'https://nav.test', token: 'secret' });
 
-    expect(await adapter.save(data, {
+    const base = { ...data, categories: [], pinnedLinks: [{ id: 'p', title: 'Pinned', url: 'https://nav.test' }] };
+    expect(await adapter.saveSnapshot(data, base, '"old"', {
       deletedCategoryIds: ['cat-1', 'cat-2', 'cat-2'],
       deletedTodoIds: ['todo-1'],
       deletedNoteIds: ['note-1'],
-    })).toBe(true);
+    })).toBe('"new"');
 
     const [, init] = fetchMock.mock.calls[0];
     const body = JSON.parse(String(init?.body));
@@ -36,7 +37,7 @@ describe('ApiServerAdapter.save', () => {
   it('rewrites category and nested bookmark order from the current arrays', async () => {
     vi.restoreAllMocks();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response('{"success":true}', { status: 200, headers: { 'content-type': 'application/json' } }),
+      new Response('{"success":true}', { status: 200, headers: { 'content-type': 'application/json', ETag: '"new"' } }),
     );
     const reordered: DataSchema = {
       ...data,
@@ -47,12 +48,24 @@ describe('ApiServerAdapter.save', () => {
     };
     const adapter = new ApiServerAdapter({ baseUrl: 'https://nav.test' });
 
-    await adapter.save(reordered);
+    await adapter.saveSnapshot(reordered, data, '"old"');
 
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     expect(body.categories.map((category: { order: number }) => category.order)).toEqual([0, 1]);
     expect(body.categories[0].links[0].order).toBe(0);
     expect(body.categories[0].links[0].children[0].order).toBe(0);
+  });
+
+  it('sends only changed settings and treats a stale version as a conflict', async () => {
+    vi.restoreAllMocks();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 412 }));
+    const adapter = new ApiServerAdapter({ baseUrl: '' });
+    const edited = { ...data, settings: { ...data.settings, title: 'Renamed' } };
+
+    await expect(adapter.saveSnapshot(edited, data, '"old"')).rejects.toBeInstanceOf(NavDataConflict);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(new Headers(init?.headers).get('If-Match')).toBe('"old"');
+    expect(JSON.parse(String(init?.body))).toEqual({ settings: { title: 'Renamed' } });
   });
 
   it('resolves upload paths against the configured backend', async () => {
@@ -70,6 +83,6 @@ describe('ApiServerAdapter.save', () => {
     vi.restoreAllMocks();
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const adapter = new ApiServerAdapter({ baseUrl: '' });
-    await expect(adapter.save(data, { deletedTodoIds: ['todo-1'] })).resolves.toBe(false);
+    await expect(adapter.saveSnapshot(data, data, '"old"')).resolves.toBeNull();
   });
 });

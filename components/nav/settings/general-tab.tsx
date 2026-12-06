@@ -76,7 +76,7 @@ export function GeneralTab({ localData, setLocalData, onRefreshWallpaper, onSave
     saveTimerRef.current = null;
     const data = pendingDataRef.current;
     pendingDataRef.current = null;
-    if (data) onSaveRef.current?.(data);
+    if (data) onSaveRef.current?.(localDataRef.current);
   }, []);
 
   const debouncedSave = useCallback((data: DataSchema) => {

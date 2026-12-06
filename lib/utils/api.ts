@@ -19,12 +19,14 @@ export interface ApiRequestOptions {
   method?: string;
   /** 响应解析方式（默认 json）；日志等纯文本接口用 text */
   responseType?: "json" | "text";
+  signal?: AbortSignal;
 }
 
 export interface ApiOk<T> {
   ok: true;
   status: number;
   data: T;
+  headers?: Headers;
 }
 
 export interface ApiFail<T = unknown> {
@@ -49,7 +51,8 @@ export async function request<T = unknown>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<ApiResult<T>> {
-  const { body, headers = {}, method, responseType = "json" } = options;
+  const { body, headers = {}, method, responseType = "json", signal } = options;
+  if (signal?.aborted) return { ok: false, status: 0 };
   const finalHeaders: Record<string, string> = { ...headers };
   let finalBody: BodyInit | undefined;
 
@@ -65,12 +68,13 @@ export async function request<T = unknown>(
       method: method ?? (body !== undefined ? "POST" : "GET"),
       headers: finalHeaders,
       body: finalBody,
+      ...(signal ? { signal } : {}),
     });
     const data = (responseType === "text"
       ? await res.text()
       : await res.json().catch(() => ({}))) as T;
     if (!res.ok) return { ok: false, status: res.status, data };
-    return { ok: true, status: res.status, data };
+    return { ok: true, status: res.status, data, headers: res.headers };
   } catch {
     // 网络异常 / 静态部署无后端：静默失败，调用方按 null 处理
     return { ok: false, status: 0 };
@@ -82,8 +86,9 @@ export async function apiGet<T = unknown>(
   baseUrl: string | null | undefined,
   path: string,
   headers?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<T | null> {
-  const res = await request<T>(baseUrl, path, { method: "GET", headers });
+  const res = await request<T>(baseUrl, path, { method: "GET", headers, signal });
   return res.ok ? res.data : null;
 }
 

@@ -71,7 +71,7 @@ func isPublicRead(path string) bool {
 //   - Everything else — requires a valid session cookie, regardless of method
 //
 // This closes the previous "all GET requests are public" hole, which exposed
-// secret settings (session_secret, bot/ai/device configs) and the unauthenticated
+// secret settings (session_secret and device credentials) and the unauthenticated
 // SSH WebSocket / SSRF endpoints to anyone who could reach the server.
 func SessionAuth(secrets *session.SecretProvider) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

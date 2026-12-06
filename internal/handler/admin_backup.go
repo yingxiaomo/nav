@@ -3,18 +3,24 @@ package handler
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/YingXiaoMo/nav/internal/db"
-	"github.com/YingXiaoMo/nav/internal/db/queries"
 	"github.com/YingXiaoMo/nav/internal/model"
 	"github.com/YingXiaoMo/nav/internal/remote"
 	"github.com/YingXiaoMo/nav/internal/secret"
 )
 
-// ===== Backup export types (match TypeScript FullBackup structure) =====
+const (
+	maxAdminBackupBytes = 10 << 20 // 10 MiB
+	adminBackupTooLarge = "全量备份超过 10 MiB"
+)
+
+// ===== Backup v1 types =====
 
 type backupCategory struct {
 	ID        string `json:"id"`
@@ -64,7 +70,7 @@ type adminBackupExport struct {
 
 type adminBackupImport struct {
 	Version        int                             `json:"version"`
-	Settings       map[string]string               `json:"settings"`
+	Settings       map[string]*string              `json:"settings"`
 	Categories     []backupCategory                `json:"categories"`
 	Bookmarks      []backupBookmark                `json:"bookmarks"`
 	Todos          []model.Todo                    `json:"todos"`
@@ -179,8 +185,9 @@ func (h *Handler) ExportBackup() http.HandlerFunc {
 			return
 		}
 
-		// 会话签名密钥不可随备份导出，导入时保留目标实例的现值。
-		delete(backup.Settings, "session_secret")
+		for key := range protectedSettings {
+			delete(backup.Settings, key)
+		}
 		if h.DockerMeta != nil {
 			backup.DockerMetadata = h.DockerMeta.GetAll()
 		}
@@ -189,29 +196,97 @@ func (h *Handler) ExportBackup() http.HandlerFunc {
 			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
 			return
 		}
-		model.RespondJSON(w, http.StatusOK, backup)
+		payload, err := json.Marshal(backup)
+		if err != nil {
+			slog.Error("备份导出: 编码失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "备份导出失败")
+			return
+		}
+		if len(payload) > maxAdminBackupBytes {
+			model.RespondError(w, http.StatusRequestEntityTooLarge, adminBackupTooLarge)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if _, err := w.Write(payload); err != nil {
+			slog.Error("备份导出: 写入响应失败", "error", err)
+		}
 	}
+}
+
+func (body adminBackupImport) validationMessage() string {
+	if body.Version != 1 {
+		return "不兼容的备份版本"
+	}
+	if body.Settings == nil {
+		return "全量备份缺少有效的 settings 对象"
+	}
+	for _, value := range body.Settings {
+		if value == nil {
+			return "全量备份的 settings 值必须为字符串"
+		}
+	}
+	if body.Categories == nil || body.Bookmarks == nil || body.Todos == nil || body.Notes == nil || body.MonitorTargets == nil {
+		return "全量备份必须包含 categories、bookmarks、todos、notes 和 monitorTargets 数组"
+	}
+
+	categories := make(map[string]bool, len(body.Categories))
+	for _, cat := range body.Categories {
+		if cat.ID == "" || categories[cat.ID] {
+			return "全量备份包含空白或重复的分类 ID"
+		}
+		categories[cat.ID] = true
+	}
+	parents := make(map[string]string, len(body.Bookmarks))
+	for _, bm := range body.Bookmarks {
+		if _, exists := parents[bm.ID]; bm.ID == "" || exists {
+			return "全量备份包含空白或重复的书签 ID"
+		}
+		if !categories[bm.CategoryID] {
+			return "全量备份中书签所属分类不存在"
+		}
+		parents[bm.ID] = bm.ParentID
+	}
+
+	// 回到同一次遍历的节点才是环；之前遍历过的路径已经验证。
+	visited := make(map[string]string, len(parents))
+	for start := range parents {
+		for id := start; id != ""; id = parents[id] {
+			if from, ok := visited[id]; ok {
+				if from == start {
+					return "全量备份中书签的父子关系存在循环"
+				}
+				break
+			}
+			if _, ok := parents[id]; !ok {
+				return "全量备份中父书签不存在"
+			}
+			visited[id] = start
+		}
+	}
+	return ""
 }
 
 // ImportBackup handles POST /api/v1/admin/backup.
 func (h *Handler) ImportBackup() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body adminBackupImport
-		r.Body = http.MaxBytesReader(w, r.Body, 10<<20) // 10MB limit
-		if !model.DecodeJSON(r, &body) {
-			model.RespondError(w, http.StatusBadRequest, "请求体格式错误")
-			return
-		}
-		if body.Version != 1 {
-			model.RespondError(w, http.StatusBadRequest, "不兼容的备份版本")
-			return
-		}
-
-		// 保存全部现有设置，避免导入覆盖未备份的配置（如 bot_config、ai_config 等）
-		existingSettings, err := queries.GetAllSettings(r.Context(), h.DB)
+		payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAdminBackupBytes))
 		if err != nil {
-			slog.Error("备份导入: 读取现有设置失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "恢复失败")
+			var sizeErr *http.MaxBytesError
+			if errors.As(err, &sizeErr) {
+				model.RespondError(w, http.StatusRequestEntityTooLarge, adminBackupTooLarge)
+			} else {
+				model.RespondError(w, http.StatusBadRequest, "无法读取全量备份")
+			}
+			return
+		}
+		var body adminBackupImport
+		if err := json.Unmarshal(payload, &body); err != nil {
+			model.RespondError(w, http.StatusBadRequest, "文件不是有效的全量备份 JSON")
+			return
+		}
+		if message := body.validationMessage(); message != "" {
+			model.RespondError(w, http.StatusBadRequest, message)
 			return
 		}
 
@@ -231,7 +306,7 @@ func (h *Handler) ImportBackup() http.HandlerFunc {
 			return
 		}
 
-		tables := []string{"bookmarks", "categories", "todos", "notes", "settings", "monitor_targets"}
+		tables := []string{"bookmarks", "categories", "todos", "notes", "monitor_targets"}
 		for _, t := range tables {
 			if _, err := tx.ExecContext(r.Context(), "DELETE FROM "+t); err != nil {
 				slog.Error("备份导入: 清空表失败", "error", err, "table", t)
@@ -240,18 +315,18 @@ func (h *Handler) ImportBackup() http.HandlerFunc {
 			}
 		}
 
-		for key, value := range body.Settings {
-			// 备份文件不可覆盖会话密钥（保护键由"保留现有设置"循环以现值恢复）；
-			// 设备配置密码按入库要求静态加密。
+		for key, setting := range body.Settings {
+			// 保留保护键与备份未提供的设置；设备配置密码按入库要求静态加密。
 			if protectedSettings[key] {
 				slog.Warn("备份导入: 跳过受保护设置键", "key", key)
 				continue
 			}
+			value := *setting
 			if key == "device_config" {
 				value = remote.EncryptDeviceConfigJSON(value)
 			}
 			if _, err := tx.ExecContext(r.Context(),
-				"INSERT INTO settings (key, value) VALUES (?, ?)", key, value); err != nil {
+				"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value); err != nil {
 				slog.Error("备份导入: 恢复设置失败", "error", err, "key", key)
 				model.RespondError(w, http.StatusInternalServerError, "恢复失败")
 				return
@@ -322,45 +397,23 @@ func (h *Handler) ImportBackup() http.HandlerFunc {
 			}
 		}
 
-		// 保留导入未覆盖的现有设置。保护键（session_secret）始终以导入前的
-		// 现值恢复：Go 导出的备份文件里带有该键，若在下面的循环里被
-		// "备份已提供"跳过，则 DELETE 之后无人恢复 → 导入完成即全员登出。
-		for key, value := range existingSettings {
-			if protectedSettings[key] {
-				if _, err := tx.ExecContext(r.Context(),
-					"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-					key, value, value); err != nil {
-					slog.Error("备份导入: 恢复保护键失败", "error", err, "key", key)
-					model.RespondError(w, http.StatusInternalServerError, "恢复失败")
-					return
-				}
-				continue
-			}
-			if _, exists := body.Settings[key]; exists {
-				continue // 备份已提供此设置
-			}
-			if _, err := tx.ExecContext(r.Context(),
-				"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-				key, value, value); err != nil {
-				slog.Error("备份导入: 保留现有设置失败", "error", err, "key", key)
-				model.RespondError(w, http.StatusInternalServerError, "恢复失败")
-				return
-			}
-		}
-
 		if err := tx.Commit(); err != nil {
 			slog.Error("备份导入: 提交事务失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "恢复失败")
 			return
 		}
 
+		if value, ok := body.Settings["monitor_notify"]; ok {
+			h.reloadNotifier(*value)
+		}
+
 		// 跨机恢复检查：备份中的加密凭据必须能用本机 NAV_SECRET_KEY 解密。
 		// 无论目标机"未配密钥"还是"配了不同密钥"，解不开都会导致导入
 		// 显示成功而 SSH 密码随后静默不可用——必须提前告知。
 		decryptBroken := false
-		if dc := body.Settings["device_config"]; strings.Contains(dc, "enc:v1:") {
+		if dc := body.Settings["device_config"]; dc != nil && strings.Contains(*dc, "enc:v1:") {
 			var devCfg remote.Config
-			if json.Unmarshal([]byte(dc), &devCfg) == nil {
+			if json.Unmarshal([]byte(*dc), &devCfg) == nil {
 				for _, d := range devCfg.Devices {
 					if secret.IsEncrypted(d.Password) {
 						if _, err := secret.Decrypt(d.Password); err != nil {

@@ -28,7 +28,7 @@ export interface GroupItem {
   alias?: DeviceAlias;
   /** 选中时直接以这些参数执行 prefix 对应的命令 */
   args?: string[];
-  /** 多行内容（AI 回答、日志）按原样换行显示，不截断成单行 */
+  /** 多行日志和命令输出按原样换行显示，不截断成单行 */
   multiline?: boolean;
 }
 

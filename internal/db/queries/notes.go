@@ -7,7 +7,7 @@ import (
 	"github.com/YingXiaoMo/nav/internal/model"
 )
 
-func GetAllNotes(ctx context.Context, db *sql.DB) ([]model.Note, error) {
+func GetAllNotes(ctx context.Context, db queryer) ([]model.Note, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, title, content, updated_at FROM notes ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err

@@ -22,6 +22,7 @@ export function LogViewer({ containerName, baseUrl, onClose }: LogViewerProps) {
         return next.length > 500 ? next.slice(-500) : next;
       });
     };
+    es.addEventListener('end', () => es.close());
     es.onerror = () => es.close();
     return () => es.close();
   }, [containerName, baseUrl]);
@@ -46,7 +47,7 @@ export function LogViewer({ containerName, baseUrl, onClose }: LogViewerProps) {
         {lines.length === 0 ? (
           <div className="text-white/40 text-center py-8">等待日志输出...</div>
         ) : (
-          lines.map((line, i) => <div key={i}>{line}</div>)
+          lines.map((line, i) => <div key={i} className="whitespace-pre-wrap break-words">{line}</div>)
         )}
       </div>
     </div>

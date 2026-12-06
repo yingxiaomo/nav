@@ -11,9 +11,12 @@ services:
     # 可选：静态加密数据库中的敏感凭证（SSH / 设备密码）。设置任意强随机串即可
     # （例：openssl rand -hex 32）。不设则明文存储（向后兼容）。
     # 注意：更换此值会导致已加密的旧凭证无法解密，需要重新录入。
-    # environment:
-    #   - NAV_SECRET_KEY=change-me-to-a-strong-random-string
+    environment:
+      # 首次初始化前，从部署环境传入独立的强随机密钥；已有账号时无需设置。
+      - NAV_BOOTSTRAP_SECRET=${NAV_BOOTSTRAP_SECRET:-}
+      # - NAV_SECRET_KEY=change-me-to-a-strong-random-string
     restart: unless-stopped
+    stop_grace_period: 30s
     logging:
       driver: "json-file"
       options:

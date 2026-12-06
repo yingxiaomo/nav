@@ -3,10 +3,16 @@ package handler
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -208,8 +214,7 @@ const (
 	maxUsernameBytes = 128
 	// bcrypt 只接受 72 字节以内的密码，超出时 GenerateFromPassword 返回错误
 	maxPasswordBytes = 72
-	// 首次初始化只在进程启动后这段时间内开放：部署后到站长完成初始化之间，
-	// 能访问端口的任何人都可抢先注册管理员
+	// 首次初始化除密钥外，仍需在进程启动后的开放窗口内完成。
 	setupWindow = 15 * time.Minute
 )
 
@@ -256,7 +261,8 @@ func (h *Handler) Login() http.HandlerFunc {
 
 		recordLoginAttempt := func(success bool) { finishLoginAttempt(limitKey, ip, success) }
 
-		user, err := queries.GetUserByUsername(r.Context(), db, body.Username)
+		// The hash and signing key must come from the same database snapshot.
+		user, secret, err := queries.GetUserByUsername(r.Context(), db, body.Username)
 		if err != nil {
 			slog.Error("查询用户失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
@@ -278,19 +284,24 @@ func (h *Handler) Login() http.HandlerFunc {
 			return
 		}
 
-		recordLoginAttempt(true)
-
-		secret, _ := queries.GetSetting(r.Context(), db, "session_secret")
 		if secret == "" {
-			secret = generateSessionSecret()
-			if err := queries.SetSetting(r.Context(), db, "session_secret", secret); err != nil {
+			err := h.Secrets.Rotate(func() error {
+				var err error
+				secret, err = queries.InitializeUserSessionSecret(r.Context(), db, user.ID, user.PasswordHash, generateSessionSecret())
+				return err
+			})
+			if errors.Is(err, sql.ErrNoRows) {
+				model.RespondError(w, http.StatusUnauthorized, "用户名或密码错误")
+				return
+			}
+			if err != nil {
 				slog.Error("保存会话密钥失败", "error", err)
 				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 				return
 			}
-			h.Secrets.Invalidate()
 		}
 
+		recordLoginAttempt(true)
 		cookieValue := session.Sign(user.ID, secret)
 		setSessionCookie(w, cookieValue, isSecureRequest(r))
 
@@ -302,30 +313,42 @@ func (h *Handler) Login() http.HandlerFunc {
 // Logout handles POST /api/v1/auth/logout
 func (h *Handler) Logout() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		secret := generateSessionSecret()
-		if err := queries.SetSetting(r.Context(), h.DB, "session_secret", secret); err != nil {
+		if err := h.Secrets.Rotate(func() error {
+			return queries.SetSetting(r.Context(), h.DB, "session_secret", generateSessionSecret())
+		}); err != nil {
 			slog.Error("轮换会话密钥失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-		h.Secrets.Invalidate()
 		clearSessionCookie(w)
 		model.RespondJSON(w, http.StatusOK, map[string]any{"success": true})
 	}
 }
 
-// setupMu 串行化初始化请求：GetUserCount 检查与 CreateUser 非原子，
-// 并发两个 setup 请求可各用不同用户名建出两个管理员（TOCTOU）
-var setupMu sync.Mutex
+// updateCredentials commits a credential change and its signing key together.
+func (h *Handler) updateCredentials(ctx context.Context, secret string, change func(*sql.Tx) error) error {
+	return h.Secrets.Rotate(func() error {
+		tx, err := h.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := change(tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('session_secret', ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, secret); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
 
 // Setup handles POST /api/v1/auth/setup — initial admin account creation
 func (h *Handler) Setup() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		db := h.DB
-		setupMu.Lock()
-		defer setupMu.Unlock()
-
-		count, err := queries.GetUserCount(r.Context(), db)
+		ctx := r.Context()
+		count, err := queries.GetUserCount(ctx, h.DB)
 		if err != nil {
 			slog.Error("查询用户数失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
@@ -340,12 +363,24 @@ func (h *Handler) Setup() http.HandlerFunc {
 			return
 		}
 
+		bootstrapSecret := os.Getenv("NAV_BOOTSTRAP_SECRET")
+		if strings.TrimSpace(bootstrapSecret) == "" {
+			model.RespondError(w, http.StatusForbidden, "请先在服务端设置 NAV_BOOTSTRAP_SECRET")
+			return
+		}
+
 		var body struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
+			Username        string `json:"username"`
+			Password        string `json:"password"`
+			BootstrapSecret string `json:"bootstrapSecret"`
 		}
 		if !model.DecodeJSON(r, &body) {
 			model.RespondError(w, http.StatusBadRequest, "请求体格式错误")
+			return
+		}
+		expected, supplied := sha256.Sum256([]byte(bootstrapSecret)), sha256.Sum256([]byte(body.BootstrapSecret))
+		if subtle.ConstantTimeCompare(expected[:], supplied[:]) != 1 {
+			model.RespondError(w, http.StatusForbidden, "初始化密钥错误")
 			return
 		}
 		if body.Username == "" {
@@ -375,24 +410,20 @@ func (h *Handler) Setup() http.HandlerFunc {
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-		userID := model.NewID()
-		if err := queries.CreateUser(r.Context(), db, userID, body.Username, string(hashed), model.Now()); err != nil {
-			slog.Error("创建用户失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "创建用户失败，用户名可能已存在")
+		userID, secret := model.NewID(), generateSessionSecret()
+		err = h.updateCredentials(ctx, secret, func(tx *sql.Tx) error {
+			return queries.CreateUser(ctx, tx, userID, body.Username, string(hashed), model.Now())
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			model.RespondError(w, http.StatusBadRequest, "管理员账号已配置，不能重复初始化")
+			return
+		}
+		if err != nil {
+			slog.Error("初始化管理员失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "创建管理员账号失败")
 			return
 		}
 
-		// 初始化后自动登录：签发会话 cookie，免去再手动登录一次
-		secret, _ := queries.GetSetting(r.Context(), db, "session_secret")
-		if secret == "" {
-			secret = generateSessionSecret()
-			if err := queries.SetSetting(r.Context(), db, "session_secret", secret); err != nil {
-				slog.Error("保存会话密钥失败", "error", err)
-				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-				return
-			}
-			h.Secrets.Invalidate()
-		}
 		setSessionCookie(w, session.Sign(userID, secret), isSecureRequest(r))
 
 		slog.Info("管理员初始化完成并自动登录", "username", body.Username)
@@ -427,8 +458,19 @@ func (h *Handler) ChangePassword() http.HandlerFunc {
 			return
 		}
 
-		uid, loggedIn := checkSession(r, h.Secrets)
-		if !loggedIn || uid == "" {
+		cookie, err := r.Cookie(session.CookieName)
+		if err != nil || h.Secrets == nil {
+			model.RespondError(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		ctx := r.Context()
+		oldSecret := h.Secrets.Get(ctx)
+		if oldSecret == "" {
+			model.RespondError(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		uid := session.Verify(cookie.Value, oldSecret)
+		if uid == "" {
 			model.RespondError(w, http.StatusUnauthorized, "请先登录")
 			return
 		}
@@ -456,7 +498,7 @@ func (h *Handler) ChangePassword() http.HandlerFunc {
 
 		// 直接用 uid 查用户
 		var pwHash string
-		err := db.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id = ?`, uid).Scan(&pwHash)
+		err = db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, uid).Scan(&pwHash)
 		if err != nil {
 			slog.Error("查询用户密码失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
@@ -478,19 +520,18 @@ func (h *Handler) ChangePassword() http.HandlerFunc {
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-		if err := queries.UpdateUserPassword(r.Context(), db, uid, string(newHash)); err != nil {
-			slog.Error("更新密码失败", "error", err)
+		err = h.updateCredentials(ctx, generateSessionSecret(), func(tx *sql.Tx) error {
+			return queries.UpdateUserPassword(ctx, tx, uid, pwHash, oldSecret, string(newHash))
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			model.RespondError(w, http.StatusUnauthorized, "会话已失效，请重新登录")
+			return
+		}
+		if err != nil {
+			slog.Error("修改密码失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
-
-		secret := generateSessionSecret()
-		if err := queries.SetSetting(r.Context(), db, "session_secret", secret); err != nil {
-			slog.Error("轮换会话密钥失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-			return
-		}
-		h.Secrets.Invalidate()
 
 		slog.Info("密码修改成功", "uid", uid)
 		model.RespondJSON(w, http.StatusOK, map[string]any{

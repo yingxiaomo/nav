@@ -7,7 +7,7 @@ package main
 // 覆盖：健康检查、认证（setup/登录/限流/登出）、匿名门控 401、安全响应头、
 // 分类与书签 CRUD+排序、聚合数据（匿名剥离笔记/待办）、搜索与 LIKE 转义、
 // 设置保护键、上传生命周期、监控 CRUD+首轮检查、备份导出/导入往返、
-// AI/SSH 错误路径、静态页、优雅关闭。
+// SSH 错误路径、静态页、优雅关闭。
 //
 // 不覆盖（环境受限）：Docker socket 端点（CI/本地无 socket 或平台不同，
 // 已在真实 NAS 部署上人工验证）、WebSocket 终端交互。
@@ -261,7 +261,7 @@ func TestServeCancelsStreamsAtShutdownStart(t *testing.T) {
 	}
 }
 
-// 写超时须长于处理器内部最长超时（SSH exec / LLM 均为 30s），否则超时错误发不出去
+// 写超时须长于处理器内部最长超时（SSH exec 为 30s），否则超时错误发不出去
 func TestWriteTimeoutExceedsHandlerTimeouts(t *testing.T) {
 	if writeTimeout <= 30*time.Second {
 		t.Fatalf("writeTimeout=%v 必须大于处理器内部的 30s 超时", writeTimeout)
@@ -269,6 +269,8 @@ func TestWriteTimeoutExceedsHandlerTimeouts(t *testing.T) {
 }
 
 func TestSmoke(t *testing.T) {
+	const bootstrapSecret = "smoke-bootstrap-secret"
+	t.Setenv("NAV_BOOTSTRAP_SECRET", bootstrapSecret)
 	base := startTestServer(t)
 	c := newSmokeClient()
 
@@ -294,7 +296,7 @@ func TestSmoke(t *testing.T) {
 
 	// ── 4. setup 初始化（自动签发会话） ──
 	st, body = doJSON(t, c, http.MethodPost, base+"/api/v1/auth/setup",
-		map[string]string{"username": "smoke-admin", "password": smokePass})
+		map[string]string{"username": "smoke-admin", "password": smokePass, "bootstrapSecret": bootstrapSecret})
 	expect(t, "setup 201", st == http.StatusCreated, fmt.Sprintf("%d %s", st, body))
 	st, body = doJSON(t, c, http.MethodGet, base+"/api/v1/auth/status", nil)
 	expect(t, "登录态生效", strings.Contains(body, `"loggedIn":true`), body)
@@ -322,10 +324,13 @@ func TestSmoke(t *testing.T) {
 	expect(t, "书签列表含改名", strings.Contains(body, "Smoke Renamed"), body)
 
 	// ── 6. 聚合数据：登录态完整、匿名剥离笔记/待办 ──
-	st, _ = doJSON(t, c, http.MethodPut, base+"/api/v1/data", map[string]any{
+	dataURL := base + "/api/v1/data"
+	etag := httpGet(t, c, dataURL).Header.Get("ETag")
+	expect(t, "GET /data ETag", etag != "", etag)
+	st, _ = doJSON(t, c, http.MethodPut, dataURL, map[string]any{
 		"notes": []map[string]any{{"id": "n1", "title": "SmokeNote", "content": "secret-content", "updatedAt": 123}},
 		"todos": []map[string]any{{"id": "t1", "text": "smoke-task", "completed": false, "createdAt": 123}},
-	})
+	}, etag)
 	expect(t, "PUT /data", st == http.StatusOK, st)
 	_, body = doJSON(t, c, http.MethodGet, base+"/api/v1/data", nil)
 	expect(t, "登录态含笔记", strings.Contains(body, "SmokeNote"), "")
@@ -405,13 +410,17 @@ func TestSmoke(t *testing.T) {
 	expect(t, "备份不含 session_secret", !strings.Contains(backupBody, "session_secret"), "")
 	st, _ = doJSON(t, c, http.MethodPut, base+"/api/v1/settings", map[string]string{"title": "SMOKE-TITLE-2"})
 	expect(t, "导入前改标题", st == http.StatusOK, st)
+	beforeRestore := httpGet(t, c, dataURL).Header.Get("ETag")
+	expect(t, "导入前 ETag", beforeRestore != "", beforeRestore)
 	var backup map[string]any
 	if err := json.Unmarshal([]byte(backupBody), &backup); err != nil {
 		t.Fatalf("备份 JSON 解析失败: %v", err)
 	}
 	st, _ = doJSON(t, c, http.MethodPost, base+"/api/v1/admin/backup", backup)
 	expect(t, "导入备份", st == http.StatusOK, st)
-	_, body = doJSON(t, c, http.MethodGet, base+"/api/v1/data", nil)
+	st, _ = doJSON(t, c, http.MethodPut, dataURL, map[string]string{}, beforeRestore)
+	expect(t, "备份还原后旧导航版本失效", st == http.StatusPreconditionFailed, st)
+	_, body = doJSON(t, c, http.MethodGet, dataURL, nil)
 	expect(t, "标题被还原", strings.Contains(body, "SMOKE-TITLE-1"), "")
 	st, body = doJSON(t, c, http.MethodGet, base+"/api/v1/auth/status", nil)
 	expect(t, "导入后 cookie 仍有效（保护键回归）", st == http.StatusOK && strings.Contains(body, `"loggedIn":true`), body)
@@ -428,10 +437,6 @@ func TestSmoke(t *testing.T) {
 	lastStatus, _ = doJSON(t, anon, http.MethodPost, base+"/api/v1/auth/login",
 		map[string]string{"username": probeUser, "password": "wrong"})
 	expect(t, "第 6 次 429（回归：限流曾从未生效）", lastStatus == http.StatusTooManyRequests, lastStatus)
-
-	// ── 13. AI 未配置错误路径（处理器把错误包成 200 + reply 文案） ──
-	st, body = doJSON(t, c, http.MethodPost, base+"/api/v1/ai/chat", map[string]string{"message": "hi"})
-	expect(t, "AI 未配置提示", strings.Contains(body, "AI 未配置"), fmt.Sprintf("%d %s", st, body))
 
 	// ── 14. SSH exec 错误路径（连接拒绝，快速失败不挂起） ──
 	st, body = doJSON(t, c, http.MethodPost, base+"/api/v1/ssh/exec",
@@ -527,7 +532,7 @@ func newSmokeClient() *http.Client {
 	return &http.Client{Jar: jar, Timeout: 15 * time.Second}
 }
 
-func doJSON(t *testing.T, c *http.Client, method, url string, body any) (int, string) {
+func doJSON(t *testing.T, c *http.Client, method, url string, body any, ifMatch ...string) (int, string) {
 	t.Helper()
 	var rd io.Reader
 	if body != nil {
@@ -543,6 +548,9 @@ func doJSON(t *testing.T, c *http.Client, method, url string, body any) (int, st
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, tag := range ifMatch {
+		req.Header.Add("If-Match", tag)
 	}
 	resp, err := c.Do(req)
 	if err != nil {

@@ -7,7 +7,7 @@ import (
 	"github.com/YingXiaoMo/nav/internal/model"
 )
 
-func GetAllCategories(ctx context.Context, db *sql.DB) ([]model.Category, error) {
+func GetAllCategories(ctx context.Context, db queryer) ([]model.Category, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, title, icon, "order", created_at FROM categories ORDER BY "order" ASC`)
 	if err != nil {
 		return nil, err

@@ -22,7 +22,6 @@ import (
 	"github.com/YingXiaoMo/nav/internal/remote"
 	"github.com/YingXiaoMo/nav/internal/service"
 	"github.com/YingXiaoMo/nav/internal/session"
-	"github.com/YingXiaoMo/nav/internal/tgbot"
 )
 
 // Config 包装所有运行时配置
@@ -145,7 +144,6 @@ func run(ctx context.Context, cfg Config) error {
 
 	// 启动后台清理任务
 	handler.StartLoginAttemptsCleanup(ctx)
-	tgbot.StartHistoryCleanup(ctx)
 
 	// Docker service (optional)
 	dockerSvc, err := service.NewDockerService()
@@ -182,34 +180,8 @@ func run(ctx context.Context, cfg Config) error {
 		slog.Info("Docker stats 快照服务已启动")
 	}
 
-	// Telegram Bot + device manager
-	var tgBot *tgbot.Bot
 	// TOFU 主机密钥校验：已知密钥持久化到 data/ssh_known_hosts.json
 	hostKeys := remote.NewHostKeyManager(cfg.DataDir + "/ssh_known_hosts.json")
-	deviceMgr := remote.NewManager(remote.NewSSHExec(hostKeys))
-	if devCfg, err := queries.GetSetting(context.Background(), database, "device_config"); err == nil {
-		deviceMgr.Load(devCfg)
-	}
-	if bt, err := queries.GetSetting(context.Background(), database, "bot_config"); err == nil && bt != "" {
-		var bc tgbot.BotConfig
-		if json.Unmarshal([]byte(bt), &bc) == nil && bc.Token != "" {
-			tgBot = tgbot.NewBot(bc)
-			cmdHandler := &tgbot.CmdHandler{
-				Health:  healthChecker,
-				Docker:  dockerSvc,
-				Devices: deviceMgr,
-				DB:      database,
-			}
-			if aiCfgStr, err := queries.GetSetting(context.Background(), database, "ai_config"); err == nil && aiCfgStr != "" {
-				var aiCfg tgbot.LLMConfig
-				json.Unmarshal([]byte(aiCfgStr), &aiCfg)
-				cmdHandler.LLM = aiCfg
-			}
-			tgBot.Start(cmdHandler)
-			defer tgBot.Stop()
-			slog.Info("TG Bot 已启动")
-		}
-	}
 
 	mux := http.NewServeMux()
 	app := &handler.Handler{
@@ -261,7 +233,7 @@ func run(ctx context.Context, cfg Config) error {
 	return serve(ctx, srv)
 }
 
-// writeTimeout 须长于处理器内部最长超时（SSH exec 与 LLM 调用均为 30s）：
+// writeTimeout 须长于处理器内部最长超时（SSH exec 为 30s）：
 // 两者相等时超时错误响应写不出去，客户端只收到 EOF。SSE 日志流每次写前
 // 自行续期写截止时间，WebSocket 升级后清除截止时间，均不受此值影响。
 const writeTimeout = 45 * time.Second

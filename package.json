@@ -57,8 +57,13 @@
     "react-dom": "^19.2.7",
     "sonner": "^2.0.7",
     "tailwind-merge": "^3.6.0",
-    "webdav": "^5.10.0",
+    "webdav": "^5.12.0",
     "zustand": "^5.0.14"
+  },
+  "overrides": {
+    "webdav": {
+      "minimatch": "^11.0.10"
+    }
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

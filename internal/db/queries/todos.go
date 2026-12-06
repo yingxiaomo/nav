@@ -7,7 +7,7 @@ import (
 	"github.com/YingXiaoMo/nav/internal/model"
 )
 
-func GetAllTodos(ctx context.Context, db *sql.DB) ([]model.Todo, error) {
+func GetAllTodos(ctx context.Context, db queryer) ([]model.Todo, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, text, completed, created_at FROM todos ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err

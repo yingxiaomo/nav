@@ -71,10 +71,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /api/v1/settings", http.HandlerFunc(h.UpdateSettings()))
 	mux.Handle("PUT /api/v1/settings/{key}", http.HandlerFunc(h.UpdateSetting()))
 
-	// AI
-	mux.Handle("POST /api/v1/ai/chat", http.HandlerFunc(h.AIChat()))
-	mux.Handle("POST /api/v1/ai/conversation", http.HandlerFunc(h.AIConversation()))
-
 	// SSH
 	mux.Handle("GET /api/v1/ws/ssh", http.HandlerFunc(h.SSHWebSocket()))
 	mux.Handle("POST /api/v1/ssh/exec", http.HandlerFunc(h.SSHExec()))

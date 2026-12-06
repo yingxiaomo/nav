@@ -2,13 +2,16 @@
 import type { CommandHandler, DeviceAlias } from "./registry";
 import { request, apiGet } from "@/lib/utils/api";
 
-export async function loadDeviceAliases(): Promise<DeviceAlias[]> {
+export async function loadDeviceAliases(signal?: AbortSignal): Promise<DeviceAlias[]> {
+  if (signal?.aborted) return [];
   const results: DeviceAlias[] = [];
-  const checks = await apiGet<{ targets?: { name: string; url?: string; sshUser?: string; sshPass?: string }[] }>(null, "/api/v1/admin/monitor/checks");
+  const checks = await apiGet<{ targets?: { name: string; url?: string; sshUser?: string; sshPass?: string }[] }>(null, "/api/v1/admin/monitor/checks", undefined, signal);
+  if (signal?.aborted) return [];
   for (const t of checks?.targets || []) {
     results.push({ name: t.name, host: t.url, type: "monitor" as const, user: t.sshUser, pass: t.sshPass });
   }
-  const cfg = await apiGet<{ value?: string }>(null, "/api/v1/settings/device_config");
+  const cfg = await apiGet<{ value?: string }>(null, "/api/v1/settings/device_config", undefined, signal);
+  if (signal?.aborted) return [];
   if (cfg?.value) {
     try {
       const devices = JSON.parse(cfg.value);
@@ -26,7 +29,8 @@ function extractHost(raw: string | undefined): string {
 }
 
 export const handler: CommandHandler = async (args, ctx) => {
-  const aliases = await loadDeviceAliases();
+  const aliases = await loadDeviceAliases(ctx.signal);
+  if (ctx.signal?.aborted) return;
   const argsStr = args.join(" ");
 
   if (!argsStr) {
@@ -49,6 +53,7 @@ export const handler: CommandHandler = async (args, ctx) => {
   const alias = aliases.find(d => argsStr.startsWith(d.name));
   if (!alias) {
     const { toast } = await import("sonner");
+    if (ctx.signal?.aborted) return;
     toast.error(`未找到设备 "${argsStr}"`);
     ctx.setLoading(false);
     return;
@@ -58,12 +63,14 @@ export const handler: CommandHandler = async (args, ctx) => {
   const sshHost = extractHost(alias.host);
   if (!sshHost) {
     const { toast } = await import("sonner");
+    if (ctx.signal?.aborted) return;
     toast.error("设备没有可用的 SSH 地址");
     ctx.setLoading(false);
     return;
   }
   if (!alias.user && !alias.pass) {
     const { toast } = await import("sonner");
+    if (ctx.signal?.aborted) return;
     toast.error(`「${alias.name}」未配置 SSH 凭证，请在监控右键 → 编辑里填写`);
     ctx.setLoading(false);
     return;
@@ -72,6 +79,7 @@ export const handler: CommandHandler = async (args, ctx) => {
   // 无命令 → 打开交互终端
   if (!cmdStr) {
     const { useUIStore } = await import("@/lib/stores");
+    if (ctx.signal?.aborted) return;
     useUIStore.getState().openSSHConnection({
       name: alias.name, host: sshHost, user: alias.user || "root", pass: alias.pass || "",
     });
@@ -80,12 +88,16 @@ export const handler: CommandHandler = async (args, ctx) => {
   }
 
   // 有命令 → 快速执行
+  if (ctx.signal?.aborted) return;
   const res = await request<{ output?: string; error?: string; message?: string }>(null, "/api/v1/ssh/exec", {
     method: "POST",
     body: { host: sshHost, user: alias.user || "root", pass: alias.pass || "", command: cmdStr },
+    signal: ctx.signal,
   });
+  if (ctx.signal?.aborted) return;
   if (!res.ok) {
     const { toast } = await import("sonner");
+    if (ctx.signal?.aborted) return;
     toast.error("SSH 失败: " + (res.data?.error || res.data?.message || "未知错误"));
     ctx.setLoading(false);
     return;

@@ -17,7 +17,7 @@ import { ResizablePanel } from "@/components/ui/resizable-panel";
 import { SystemStatusFloater } from "@/components/features/system-status-floater";
 import { AuthSetupDialog } from "@/components/features/auth-setup-dialog";
 import Image from "next/image";
-import { Brain, TerminalSquare } from "lucide-react";
+import { TerminalSquare } from "lucide-react";
 
 import { useWallpaper, useNavData, useKeyboardShortcuts, useBackendCheck } from "@/lib";
 import { openExternalUrl } from "@/lib/utils/url";
@@ -26,7 +26,6 @@ import { useUIStore } from "@/lib/stores";
 import { clearSensitiveLocalData } from "@/lib/utils/local-cleanup";
 import { useAuthStatus } from "@/lib/hooks/use-auth-status";
 import { CommandPalette } from "@/components/features/command-palette";
-import { AIPanel } from "@/components/features/ai-panel";
 import { SSHTerminalPanel } from "@/components/features/ssh-terminal";
 
 interface HomeClientProps {
@@ -141,13 +140,6 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
       handler: () => setCommandPaletteOpen(true),
       label: '打开命令面板',
       category: 'global',
-    },
-    {
-      key: 'meta+i',
-      handler: () => togglePanel('ai'),
-      label: 'AI 对话',
-      category: 'global',
-      allowInInputs: true,
     },
     {
       key: 'meta+,',
@@ -356,13 +348,6 @@ function HomeContent({ initialWallpapers }: { initialWallpapers: string[] }) {
             onOpenLink={(url) => openExternalUrl(url)}
           />
         )}
-        <ErrorBoundary name="ai-panel" fallback={null}>
-          {deployMode === 'backend' && authLoggedIn && activePanel === 'ai' && (
-            <ResizablePanel title="AI 助手" icon={<Brain className="w-5 h-5 text-purple-500" />} defaultWidth={650} defaultHeight={520} onClose={() => togglePanel('ai')} zIndex={101} onFocus={() => setActivePanel('ai')}>
-              <AIPanel />
-            </ResizablePanel>
-          )}
-        </ErrorBoundary>
         <ErrorBoundary name="ssh-terminal" fallback={null}>
           {deployMode === 'backend' && authLoggedIn && (
             // 常驻挂载：切换面板、最小化、关闭、Esc 只隐藏；卸载会断开全部 SSH 会话（远端进程收到 SIGHUP）

@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/YingXiaoMo/nav/internal/db/queries"
 	"github.com/YingXiaoMo/nav/internal/model"
@@ -222,81 +226,102 @@ func extractPinnedLinks(m map[string]string) []model.LinkItem {
 	return nil
 }
 
+// readDataSnapshot hashes the exact JSON representation, with IDs breaking ordering ties.
+func readDataSnapshot(ctx context.Context, tx *sql.Tx, includePrivate bool) ([]byte, string, error) {
+	settings, err := queries.GetAllSettings(ctx, tx)
+	if err != nil {
+		return nil, "", fmt.Errorf("获取设置失败: %w", err)
+	}
+	cats, err := queries.GetAllCategories(ctx, tx)
+	if err != nil {
+		return nil, "", fmt.Errorf("获取分类列表失败: %w", err)
+	}
+	slices.SortFunc(cats, func(a, b model.Category) int {
+		return cmp.Or(cmp.Compare(a.Order, b.Order), cmp.Compare(a.ID, b.ID))
+	})
+	data := dataExport{
+		Settings:    settingsMapToSiteSettings(settings),
+		Categories:  make([]categoryExport, 0, len(cats)),
+		PinnedLinks: extractPinnedLinks(settings),
+	}
+	for _, cat := range cats {
+		bms, err := queries.GetBookmarksByCategory(ctx, tx, cat.ID)
+		if err != nil {
+			return nil, "", fmt.Errorf("获取分类 %q 的书签失败: %w", cat.ID, err)
+		}
+		slices.SortFunc(bms, func(a, b model.Bookmark) int {
+			return cmp.Or(cmp.Compare(a.Order, b.Order), cmp.Compare(a.ID, b.ID))
+		})
+		data.Categories = append(data.Categories, categoryExport{
+			ID: cat.ID, Title: cat.Title, Icon: cat.Icon,
+			Order: cat.Order, UpdatedAt: cat.CreatedAt, Links: bookmarksToTree(bms),
+		})
+	}
+	if includePrivate {
+		data.Todos, err = queries.GetAllTodos(ctx, tx)
+		if err != nil {
+			return nil, "", fmt.Errorf("获取待办列表失败: %w", err)
+		}
+		slices.SortFunc(data.Todos, func(a, b model.Todo) int {
+			return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
+		})
+		data.Notes, err = queries.GetAllNotes(ctx, tx)
+		if err != nil {
+			return nil, "", fmt.Errorf("获取笔记列表失败: %w", err)
+		}
+		slices.SortFunc(data.Notes, func(a, b model.Note) int {
+			return cmp.Or(cmp.Compare(b.UpdatedAt, a.UpdatedAt), cmp.Compare(a.ID, b.ID))
+		})
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return nil, "", err
+	}
+	payload = append(payload, '\n')
+	return payload, fmt.Sprintf(`"%x"`, sha256.Sum256(payload)), nil
+}
+
 // ===== 处理器 =====
 
 // GetData 处理 GET /api/v1/data — 导出完整数据并重建文件夹树。
 func (h *Handler) GetData() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		db := h.DB
-
-		settingsMap, err := queries.GetAllSettings(r.Context(), db)
-		if err != nil {
-			slog.Error("获取设置失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-			return
-		}
-
-		siteSettings := settingsMapToSiteSettings(settingsMap)
-		pinnedLinks := extractPinnedLinks(settingsMap)
-
-		cats, err := queries.GetAllCategories(r.Context(), db)
-		if err != nil {
-			slog.Error("获取分类列表失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-			return
-		}
-
-		exportCats := make([]categoryExport, 0, len(cats))
-		for _, cat := range cats {
-			bms, err := queries.GetBookmarksByCategory(r.Context(), db, cat.ID)
-			if err != nil {
-				slog.Error("获取分类书签失败", "error", err, "category_id", cat.ID)
-				model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-				return
-			}
-			linkItems := bookmarksToTree(bms)
-
-			exportCats = append(exportCats, categoryExport{
-				ID: cat.ID, Title: cat.Title, Icon: cat.Icon,
-				Order: cat.Order, UpdatedAt: cat.CreatedAt, Links: linkItems,
-			})
-		}
-
-		todos, err := queries.GetAllTodos(r.Context(), db)
-		if err != nil {
-			slog.Error("获取待办列表失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-			return
-		}
-
-		notes, err := queries.GetAllNotes(r.Context(), db)
-		if err != nil {
-			slog.Error("获取笔记列表失败", "error", err)
-			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
-			return
-		}
-
-		// 笔记/待办属敏感个人数据，仅登录后下发（匿名首页只展示书签导航）
+		w.Header().Set("Cache-Control", "no-store")
+		// 会话校验可能读取同一数据库，必须在事务之外完成。
+		ctx := r.Context()
 		_, hasSession := checkSession(r, h.Secrets)
-		if !hasSession {
-			todos = nil
-			notes = nil
+		tx, err := h.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			slog.Error("开启读取事务失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+			return
 		}
+		defer tx.Rollback()
 
-		model.RespondJSON(w, http.StatusOK, dataExport{
-			Settings:    siteSettings,
-			Categories:  exportCats,
-			Todos:       todos,
-			Notes:       notes,
-			PinnedLinks: pinnedLinks,
-		})
+		payload, etag, err := readDataSnapshot(ctx, tx, hasSession)
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			slog.Error("读取导航快照失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write(payload)
 	}
 }
 
 // PutData 处理 PUT /api/v1/data — 增量保存，只 upsert 导入体提供的数据。
 func (h *Handler) PutData() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		db := h.DB
+		w.Header().Set("Cache-Control", "no-store")
+		ifMatch := r.Header.Values("If-Match")
+		if len(ifMatch) == 0 {
+			model.RespondError(w, http.StatusPreconditionRequired, "保存前需要获取导航数据版本")
+			return
+		}
 
 		var body dataImport
 		if !model.DecodeJSON(r, &body) {
@@ -304,13 +329,26 @@ func (h *Handler) PutData() http.HandlerFunc {
 			return
 		}
 
-		tx, err := db.BeginTx(r.Context(), nil)
+		ctx := r.Context()
+		tx, err := h.DB.BeginTx(ctx, nil)
 		if err != nil {
 			slog.Error("开启事务失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
 		defer tx.Rollback()
+
+		// 写入路由必须登录，只有完整快照的单个强 ETag 可以保存。
+		_, currentETag, err := readDataSnapshot(ctx, tx, true)
+		if err != nil {
+			slog.Error("读取导航快照失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+			return
+		}
+		if len(ifMatch) != 1 || ifMatch[0] != currentETag {
+			model.RespondError(w, http.StatusPreconditionFailed, "导航数据已变更，请刷新后重试")
+			return
+		}
 
 		now := model.Now()
 
@@ -343,7 +381,7 @@ func (h *Handler) PutData() http.HandlerFunc {
 			}
 		}
 		// 插入前删除待重建集合：被替换分类的书签，加上 payload 各层出现的 id（可能还在 payload
-		// 之外的分类里，如 TG /organize 刚移走的书签）。集合外的子项先挂到根上，
+		// 之外的分类里，如其它客户端刚移走的书签）。集合外的子项先挂到根上，
 		// 免得 parent_id 级联删掉其它分类里、payload 未提及的书签。
 		catsJSON, _ := json.Marshal(replacedCats)
 		idsJSON, _ := json.Marshal(linkIDs)
@@ -489,12 +527,19 @@ func (h *Handler) PutData() http.HandlerFunc {
 			}
 		}
 
+		_, newETag, err := readDataSnapshot(ctx, tx, true)
+		if err != nil {
+			slog.Error("读取保存后的导航快照失败", "error", err)
+			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
+			return
+		}
 		if err := tx.Commit(); err != nil {
 			slog.Error("提交事务失败", "error", err)
 			model.RespondError(w, http.StatusInternalServerError, "服务器内部错误")
 			return
 		}
 
+		w.Header().Set("ETag", newETag)
 		model.RespondJSON(w, http.StatusOK, map[string]any{"success": true})
 	}
 }

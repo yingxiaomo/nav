@@ -13,7 +13,8 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { DataSchema, type LinkItem } from "@/lib/types";
+import { DataSchema } from "@/lib/types";
+import { deepEqual } from '@/lib/utils/common';
 import { useStorageConfig } from "@/lib/hooks/use-storage-config";
 import { useUIStore } from "@/lib/stores";
 
@@ -21,16 +22,6 @@ import { AddLinkTab } from "./add-link-tab";
 import { ManageLinksTab } from "./manage-links-tab";
 import { GeneralTab } from "./general-tab";
 import { StorageTab } from "./storage-tab";
-
-// 快照包含的全部条目 id（分类、各层链接、待办、笔记）排序后的指纹
-function idKey(data: DataSchema): string {
-  const ids: string[] = [];
-  const walk = (links: LinkItem[]) => links.forEach(l => { ids.push(`l:${l.id}`); if (l.children) walk(l.children); });
-  data.categories.forEach(c => { ids.push(`c:${c.id}`); walk(c.links || []); });
-  (data.todos || []).forEach(t => ids.push(`t:${t.id}`));
-  (data.notes || []).forEach(n => ids.push(`n:${n.id}`));
-  return ids.sort().join('|');
-}
 
 interface SettingsDialogProps {
   data: DataSchema;
@@ -51,17 +42,19 @@ export function SettingsDialog({ data, onSave, isSaving, dataReady, hasUnsavedCh
   const [draftDirty, setDraftDirty] = useState(false);
 
   const updateLocalData = useCallback((action: React.SetStateAction<DataSchema>) => {
+    const next = typeof action === 'function' ? action(localDataRef.current) : action;
+    if (next === localDataRef.current) return false;
     draftVersion.current++;
     setDraftDirty(true);
-    const next = typeof action === 'function' ? action(localDataRef.current) : action;
     localDataRef.current = next;
     setLocalData(next);
+    return true;
   }, []);
 
   const { config, setConfig: setStorageConfig } = useStorageConfig();
   const storageConfig = config || { type: 'github' as const };
-  // 草稿基于哪份主数据快照：base 是最近核对过的 data，known 是草稿见过的快照指纹（建草稿时与本对话框提交过的）
-  const [draftMeta, setDraftMeta] = useState<{ base: DataSchema; known: string[]; stale: boolean } | null>(null);
+  const target = JSON.stringify(config);
+  const [draftMeta, setDraftMeta] = useState<{ base: DataSchema; target: string; known: DataSchema[]; stale: boolean } | null>(null);
   const [wasOpen, setWasOpen] = useState(isSettingsOpen);
 
   // Store 的打开边沿覆盖鼠标与快捷键；数据就绪后建立草稿。
@@ -70,15 +63,12 @@ export function SettingsDialog({ data, onSave, isSaving, dataReady, hasUnsavedCh
     setWasOpen(isSettingsOpen);
     setDraftMeta(null);
     setDraftDirty(false);
-  } else if (isSettingsOpen && dataReady && draftMeta?.base !== data) {
-    // 主数据换了快照（重新加载、切换存储、登录态翻转、保存后回读）：未改动的草稿直接重建；
-    // 已改动的草稿只在条目与它见过的某份快照一致时沿用，否则禁止保存——
-    // 带着旧草稿保存会把它没见过的条目算进 deleted*Ids，或用模板覆盖云端。
+  } else if (isSettingsOpen && dataReady && (draftMeta?.base !== data || draftMeta.target !== target)) {
     if (!draftMeta || !draftDirty) {
       setLocalData(JSON.parse(JSON.stringify(data)) as DataSchema);
-      setDraftMeta({ base: data, known: [idKey(data)], stale: false });
+      setDraftMeta({ base: data, target, known: [data], stale: false });
     } else if (!draftMeta.stale) {
-      setDraftMeta({ ...draftMeta, base: data, stale: !draftMeta.known.includes(idKey(data)) });
+      setDraftMeta({ ...draftMeta, base: data, stale: draftMeta.target !== target || !draftMeta.known.some(snapshot => deepEqual(snapshot, data)) });
     }
   }
   // 关闭即作废在途保存的回调；ref 只在 effect 与事件中写入。
@@ -93,8 +83,7 @@ export function SettingsDialog({ data, onSave, isSaving, dataReady, hasUnsavedCh
     if (!canSave) return false;
     const version = draftVersion.current;
     // 记下提交的快照指纹：保存后主数据回读的是自己的数据，不算快照变化
-    const key = idKey(newData);
-    setDraftMeta(meta => meta && !meta.known.includes(key) ? { ...meta, known: [...meta.known, key] } : meta);
+    setDraftMeta(meta => meta && !meta.known.some(snapshot => deepEqual(snapshot, newData)) ? { ...meta, known: [meta.base, newData] } : meta);
     const saved = (await onSave(newData)) !== false;
     if (saved && version === draftVersion.current) setDraftDirty(false);
     return saved;

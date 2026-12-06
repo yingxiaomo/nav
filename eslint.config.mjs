@@ -16,13 +16,6 @@ const eslintConfig = defineConfig([
     },
   },
   {
-    files: ["**/ai-panel.tsx"],
-    rules: {
-      "@typescript-eslint/no-explicit-any": "off",
-      "react-hooks/set-state-in-effect": "warn",
-    },
-  },
-  {
     files: ["**/ssh-terminal.tsx"],
     rules: {
       "react-hooks/refs": "warn",

@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useEffect, useMemo } from "react";
 import { DataSchema, Category, LinkItem } from "@/lib/types";
-import { deepClone, findNodeInTree, removeNodeFromTree, moveNodeToTree, getAllIds, bumpFolderTimestamps } from "@/lib/utils/tree";
+import { deepClone, findNodeInTree, findPathInTree, removeNodeFromTree, moveNodeToTree, getAllIds, bumpFolderTimestamps } from "@/lib/utils/tree";
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent, DragOverEvent, DragStartEvent, DragOverlay, defaultDropAnimationSideEffects, DropAnimation } from "@dnd-kit/core";
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy, rectSortingStrategy } from "@dnd-kit/sortable";
 import { createPortal } from "react-dom";
@@ -26,7 +26,7 @@ import { ConfirmDeleteDialog } from "./confirm-delete-dialog";
 
 interface ManageLinksTabProps {
   localData: DataSchema;
-  setLocalData: React.Dispatch<React.SetStateAction<DataSchema>>;
+  setLocalData: (update: (draft: DataSchema) => DataSchema) => boolean;
 }
 
 const getChildren = (item: Category | LinkItem): (Category | LinkItem)[] | undefined =>
@@ -86,44 +86,45 @@ export function ManageLinksTab({ localData, setLocalData }: ManageLinksTabProps)
   }, [selectedIds, setLocalData]);
 
   const handleBatchMove = useCallback((targetId: string) => {
-    setLocalData(prev => {
+    const moved = setLocalData(prev => {
+      const targetPath = findPathInTree(prev.categories, targetId, getChildren);
+      const target = targetPath?.at(-1);
+      if (!targetPath || !target || (!('links' in target) && target.type !== 'folder') ||
+          targetPath.some(item => selectedIds.has(item.id))) return prev;
+
+      const roots: string[] = [];
+      for (const id of selectedIds) {
+        const path = findPathInTree(prev.categories, id, getChildren);
+        if (!path || path.length < 2) return prev;
+        if (!path.slice(0, -1).some(item => selectedIds.has(item.id))) roots.push(id);
+      }
+      if (roots.length === 0) return prev;
+
       const newData = deepClone(prev);
       const now = Date.now();
-      // 旧父链 bump（移出后路径失效，需在移除前）
-      for (const id of selectedIds) {
-        bumpFolderTimestamps(newData.categories as any, id, getChildren, now);
+      for (const id of roots) {
+        // 移出后旧父链路径失效，需在移除前更新时间戳。
+        bumpFolderTimestamps(newData.categories, id, getChildren, now);
+        const removed = removeNodeFromTree(newData.categories, id, getChildren);
+        if (!removed || !moveNodeToTree(newData.categories, targetId, removed, getChildren, setChildren)) return prev;
       }
-      const removed: LinkItem[] = [];
-      for (const id of selectedIds) {
-        const r = removeNodeFromTree(newData.categories as any, id, getChildren);
-        if (r) removed.push(r as LinkItem);
-      }
-      if (removed.length === 0) return prev;
-      const addTarget = (items: (Category | LinkItem)[]): boolean => {
-        for (const item of items) {
-          if (item.id === targetId) {
-            const ch = getChildren(item) || []; ch.push(...removed); setChildren(item, ch); return true;
-          }
-          const ch = getChildren(item);
-          if (ch && addTarget(ch)) return true;
-        }
-        return false;
-      };
-      addTarget(newData.categories);
-      // 目标文件夹及其祖先 bump（新子项进入）
-      bumpFolderTimestamps(newData.categories as any, targetId, getChildren, now);
+      bumpFolderTimestamps(newData.categories, targetId, getChildren, now);
       return newData;
     });
+    if (!moved) {
+      toast.error('批量移动失败，请重新选择链接或目标位置');
+      return;
+    }
     setSelectedIds(new Set());
     setBatchMoveTarget(null);
     toast.success(`已移动 ${selectedIds.size} 个链接`);
   }, [selectedIds, setLocalData]);
 
-  const buildFolderOptions = useCallback((excludeId?: string) => {
+  const buildFolderOptions = useCallback((excludeIds?: ReadonlySet<string>) => {
     const opts: { id: string; title: string; level: number }[] = [];
     const walk = (items: (Category | LinkItem)[], level: number) => {
       for (const item of items) {
-        if (item.id === excludeId) continue;
+        if (excludeIds?.has(item.id)) continue;
         if ('links' in item || (item as LinkItem).type === 'folder') {
           opts.push({ id: item.id, title: item.title, level });
           const ch = getChildren(item);
@@ -329,8 +330,8 @@ export function ManageLinksTab({ localData, setLocalData }: ManageLinksTabProps)
   useEffect(() => { if (currentFolder && !resolvedCurrentFolder) setFolderPath([]); }, [currentFolder, resolvedCurrentFolder]);
   const itemsToShow = resolvedCurrentFolder ? (resolvedCurrentFolder.children || []) : [];
 
-  const moveOptions = useMemo(() => buildFolderOptions(movingLink?.id), [buildFolderOptions, movingLink?.id]);
-  const batchOptions = useMemo(() => buildFolderOptions(), [buildFolderOptions]);
+  const moveOptions = useMemo(() => buildFolderOptions(movingLink ? new Set([movingLink.id]) : undefined), [buildFolderOptions, movingLink]);
+  const batchOptions = useMemo(() => buildFolderOptions(selectedIds), [buildFolderOptions, selectedIds]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 py-4">

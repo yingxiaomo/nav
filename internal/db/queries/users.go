@@ -12,25 +12,35 @@ type User struct {
 	CreatedAt    int64  `json:"createdAt"`
 }
 
-func CreateUser(ctx context.Context, db *sql.DB, id, username, passwordHash string, createdAt int64) error {
-	_, err := db.ExecContext(ctx,
-		`INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)`,
-		id, username, passwordHash, createdAt)
-	return err
+func CreateUser(ctx context.Context, tx *sql.Tx, id, username, passwordHash string, createdAt int64) error {
+	return tx.QueryRowContext(ctx, `INSERT INTO users (id, username, password_hash, created_at)
+		SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id`,
+		id, username, passwordHash, createdAt).Scan(&id)
 }
 
-func GetUserByUsername(ctx context.Context, db *sql.DB, username string) (*User, error) {
+func GetUserByUsername(ctx context.Context, db *sql.DB, username string) (*User, string, error) {
 	u := &User{}
-	err := db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, created_at FROM users WHERE username = ?`, username,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.CreatedAt)
+	var secret string
+	err := db.QueryRowContext(ctx, `SELECT id, username, password_hash, created_at,
+		COALESCE((SELECT value FROM settings WHERE key = 'session_secret'), '') FROM users WHERE username = ?`, username,
+	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.CreatedAt, &secret)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, "", nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return u, nil
+	return u, secret, nil
+}
+
+// InitializeUserSessionSecret provides a signing key for legacy accounts without one.
+func InitializeUserSessionSecret(ctx context.Context, db *sql.DB, userID, passwordHash, secret string) (string, error) {
+	var current string
+	err := db.QueryRowContext(ctx, `INSERT INTO settings (key, value)
+		SELECT 'session_secret', ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)
+		ON CONFLICT(key) DO UPDATE SET value = COALESCE(NULLIF(settings.value, ''), excluded.value)
+		RETURNING value`, secret, userID, passwordHash).Scan(&current)
+	return current, err
 }
 
 func GetUserCount(ctx context.Context, db *sql.DB) (int, error) {
@@ -39,7 +49,8 @@ func GetUserCount(ctx context.Context, db *sql.DB) (int, error) {
 	return count, err
 }
 
-func UpdateUserPassword(ctx context.Context, db *sql.DB, userID, newPasswordHash string) error {
-	_, err := db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, newPasswordHash, userID)
-	return err
+func UpdateUserPassword(ctx context.Context, tx *sql.Tx, userID, oldHash, oldSecret, newHash string) error {
+	return tx.QueryRowContext(ctx, `UPDATE users SET password_hash = ?
+		WHERE id = ? AND password_hash = ? AND EXISTS (SELECT 1 FROM settings WHERE key = 'session_secret' AND value = ?)
+		RETURNING id`, newHash, userID, oldHash, oldSecret).Scan(&userID)
 }

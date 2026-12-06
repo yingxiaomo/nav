@@ -21,7 +21,7 @@ type cpuSample struct {
 	total uint64
 }
 
-// CPU 后台采样：GetSystemInfo 的调用方（监控端点/TG/AI）并发且频繁，
+// CPU 后台采样：GetSystemInfo 的监控端点调用并发且频繁，
 // 内联读 /proc/stat + 全局采样点会互相污染（两次相邻调用 diff 归零，
 // CPU 读数错乱——历史 bug）。后台 goroutine 每 2s 采样一次并计算使用率，
 // 调用方只读快照（与 Docker stats 快照同一模式）。

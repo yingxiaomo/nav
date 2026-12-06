@@ -26,9 +26,13 @@ export function useAuthStatus() {
 
     const fetchStatus = () => {
       fetch('/api/v1/auth/status', { credentials: 'include' })
-        .then((r) => r.json())
+        .then((r) => {
+          if (!r.ok) throw new Error('读取登录状态失败');
+          return r.json();
+        })
         .then((d) => {
-          if (!cancelled) setAuthStatus(!!d.loggedIn);
+          if (typeof d?.loggedIn !== 'boolean') throw new Error('登录状态格式无效');
+          if (!cancelled) setAuthStatus(d.loggedIn);
         })
         .catch(() => {
           // 失败保留上次状态，5s 后快速重试以尽快收敛

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -38,6 +39,33 @@ func setupHandler(t *testing.T) *Handler {
 			return queries.GetSetting(ctx, database, "session_secret")
 		}),
 	}
+}
+
+func getDataETag(t *testing.T, h *Handler) string {
+	t.Helper()
+	// Only the session-gated representation can supply a PUT precondition.
+	const testSecret = "navigation-test-secret"
+	reader := Handler{DB: h.DB, Secrets: session.NewSecretProvider(func(context.Context) (string, error) {
+		return testSecret, nil
+	})}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/data", nil)
+	req.AddCookie(&http.Cookie{Name: session.CookieName, Value: session.Sign("u1", testSecret)})
+	rec := httptest.NewRecorder()
+	reader.GetData()(rec, req)
+	tag := rec.Header().Get("ETag")
+	if rec.Code != http.StatusOK || tag == "" {
+		t.Fatalf("GET /data: status=%d ETag=%q body=%s", rec.Code, tag, rec.Body)
+	}
+	return tag
+}
+
+func putCurrentData(t *testing.T, h *Handler, body io.Reader) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/data", body)
+	req.Header.Set("If-Match", getDataETag(t, h))
+	rec := httptest.NewRecorder()
+	h.PutData()(rec, req)
+	return rec
 }
 
 func TestGetData_EmptyDatabase(t *testing.T) {
@@ -126,10 +154,7 @@ func TestPutData_FullRoundTrip(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(input)
-	req := httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, req)
+	rec := putCurrentData(t, h, bytes.NewReader(body))
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -168,10 +193,7 @@ func TestPutData_PreservesAuthSettings(t *testing.T) {
 		Settings: json.RawMessage(`{"title":"New Title"}`),
 	}
 	body, _ := json.Marshal(input)
-	req := httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, req)
+	rec := putCurrentData(t, h, bytes.NewReader(body))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -204,10 +226,7 @@ func TestPutData_NestedFolderRoundTrip(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(input)
-	req := httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, req)
+	rec := putCurrentData(t, h, bytes.NewReader(body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -272,8 +291,7 @@ func TestPutData_IncrementalAndExplicitDeletes(t *testing.T) {
 			h := setupHandler(t)
 			seed := `{"categories":[{"id":"a","title":"A","links":[{"id":"la","title":"A","url":"https://a.test"}]},{"id":"b","title":"B","links":[{"id":"folder","title":"B","type":"folder","children":[{"id":"lb","title":"B","url":"https://b.test"}]}]}],"todos":[{"id":"ta","text":"A"},{"id":"tb","text":"B"}],"notes":[{"id":"na","title":"A"},{"id":"nb","title":"B"}]}`
 			for _, payload := range []string{seed, tc.payload} {
-				rec := httptest.NewRecorder()
-				h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+				rec := putCurrentData(t, h, bytes.NewBufferString(payload))
 				if rec.Code != http.StatusOK {
 					t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
 				}
@@ -332,8 +350,7 @@ func TestPutData_CrossCategoryMoveBothOrders(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rec := httptest.NewRecorder()
-				h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader(raw)))
+				rec := putCurrentData(t, h, bytes.NewReader(raw))
 				if rec.Code != http.StatusOK {
 					t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
 				}
@@ -377,8 +394,7 @@ func TestPutData_ExplicitDeletesRollbackOnFailure(t *testing.T) {
 		}
 	}
 	payload := `{"deletedCategoryIds":["delete"],"deletedTodoIds":["todo"],"deletedNoteIds":["note"],"categories":[{"id":"keep","title":"Changed","links":[]}],"settings":{"title":"fail"}}`
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+	rec := putCurrentData(t, h, bytes.NewBufferString(payload))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -414,8 +430,7 @@ func TestPutData_PinnedLinksPresence(t *testing.T) {
 			if _, err := h.DB.Exec(`INSERT INTO settings (key,value) VALUES ('pinnedLinks', '[{"id":"old","title":"Old","url":"https://old.test"}]')`); err != nil {
 				t.Fatal(err)
 			}
-			rec := httptest.NewRecorder()
-			h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(tc.payload)))
+			rec := putCurrentData(t, h, bytes.NewBufferString(tc.payload))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
 			}
@@ -435,8 +450,7 @@ func TestPutData_InvalidPinnedLinks(t *testing.T) {
 	if _, err := h.DB.Exec(`INSERT INTO settings (key,value) VALUES ('pinnedLinks', '[]')`); err != nil {
 		t.Fatal(err)
 	}
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(`{"pinnedLinks":{"bad":true}}`)))
+	rec := putCurrentData(t, h, bytes.NewBufferString(`{"pinnedLinks":{"bad":true}}`))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("got %d, want 400: %s", rec.Code, rec.Body.String())
 	}
@@ -452,13 +466,86 @@ func TestPutData_InvalidPinnedLinks(t *testing.T) {
 func TestPutData_InvalidJSON(t *testing.T) {
 	h := setupHandler(t)
 
-	req := httptest.NewRequest("PUT", "/api/v1/data", bytes.NewReader([]byte("{invalid")))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, req)
+	rec := putCurrentData(t, h, bytes.NewBufferString("{invalid"))
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestPutData_RequiresExactCurrentETag(t *testing.T) {
+	h := setupHandler(t)
+	seed := putCurrentData(t, h, bytes.NewBufferString(`{"categories":[{"id":"a","title":"A","links":[{"id":"b","title":"B","url":"https://b.test"}]}]}`))
+	if seed.Code != http.StatusOK || seed.Body.String() != "{\"success\":true}\n" {
+		t.Fatalf("seed PUT: %d: %s", seed.Code, seed.Body)
+	}
+	oldTag := seed.Header().Get("ETag")
+	if oldTag == "" || oldTag != getDataETag(t, h) {
+		t.Fatalf("PUT ETag %q does not match the next GET", oldTag)
+	}
+
+	// The bookmark CRUD updates content without bumping created_at.
+	if _, err := queries.UpdateBookmark(context.Background(), h.DB, "b", model.BookmarkInput{
+		CategoryID: "a", Title: "Renamed", URL: "https://b.test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	currentTag := getDataETag(t, h)
+	if oldTag == currentTag || currentTag[0] != '"' || currentTag[len(currentTag)-1] != '"' {
+		t.Fatalf("expected a new strong ETag after CRUD: previous=%q current=%q", oldTag, currentTag)
+	}
+	anon := httptest.NewRecorder()
+	h.GetData()(anon, httptest.NewRequest(http.MethodGet, "/api/v1/data", nil))
+
+	for _, tc := range []struct {
+		name string
+		tags []string
+		want int
+	}{
+		{"missing", nil, http.StatusPreconditionRequired},
+		{"stale", []string{oldTag}, http.StatusPreconditionFailed},
+		{"anonymous", []string{anon.Header().Get("ETag")}, http.StatusPreconditionFailed},
+		{"weak", []string{"W/" + currentTag}, http.StatusPreconditionFailed},
+		{"wildcard", []string{"*"}, http.StatusPreconditionFailed},
+		{"list", []string{currentTag + ", " + oldTag}, http.StatusPreconditionFailed},
+		{"duplicate lines", []string{currentTag, currentTag}, http.StatusPreconditionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/data", bytes.NewBufferString(`{"deletedCategoryIds":["a"],"settings":{"title":"stale"}}`))
+			for _, tag := range tc.tags {
+				req.Header.Add("If-Match", tag)
+			}
+			rec := httptest.NewRecorder()
+			h.PutData()(rec, req)
+			if rec.Code != tc.want || rec.Header().Get("ETag") != "" || getDataETag(t, h) != currentTag {
+				t.Fatalf("PUT status=%d ETag=%q body=%s; want %d and unchanged snapshot", rec.Code, rec.Header().Get("ETag"), rec.Body, tc.want)
+			}
+		})
+	}
+}
+
+func TestPutData_ConcurrentSavesUseSameBaseline(t *testing.T) {
+	h := setupHandler(t)
+	baseline := getDataETag(t, h)
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for _, payload := range []string{`{"settings":{"title":"first"}}`, `{"settings":{"title":"second"}}`} {
+		go func() {
+			<-start
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/data", bytes.NewBufferString(payload))
+			req.Header.Set("If-Match", baseline)
+			rec := httptest.NewRecorder()
+			h.PutData()(rec, req)
+			results <- rec
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a.Code != http.StatusOK {
+		a, b = b, a
+	}
+	if a.Code != http.StatusOK || b.Code != http.StatusPreconditionFailed || a.Header().Get("ETag") != getDataETag(t, h) {
+		t.Fatalf("want one committed write and one 412; got %d (%s) and %d (%s)", a.Code, a.Body, b.Code, b.Body)
 	}
 }
 
@@ -504,9 +591,23 @@ func TestGetData_HidesNotesTodosForAnonymous(t *testing.T) {
 	if len(authed.Notes) != 1 || len(authed.Todos) != 1 {
 		t.Errorf("登录后应完整下发, got notes=%d todos=%d", len(authed.Notes), len(authed.Todos))
 	}
+	anonTag, authedTag := rec.Header().Get("ETag"), recAuth.Header().Get("ETag")
+	if anonTag == "" || authedTag == "" || anonTag == authedTag ||
+		rec.Header().Get("Cache-Control") != "no-store" || recAuth.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected distinct, non-cacheable anonymous and authenticated snapshots: %q vs %q", anonTag, authedTag)
+	}
+	// Private-only edits must not change the anonymous ETag.
+	if _, err := h.DB.Exec(`UPDATE notes SET content='changed' WHERE id='n1'`); err != nil {
+		t.Fatal(err)
+	}
+	after := httptest.NewRecorder()
+	h.GetData()(after, httptest.NewRequest("GET", "/api/v1/data", nil))
+	if after.Header().Get("ETag") != anonTag || getDataETag(t, h) == authedTag {
+		t.Fatal("private edit should only change the authenticated snapshot ETag")
+	}
 }
 
-// 书签当前所在分类不在 payload 里（如 TG /organize 移走）或 payload 内 id 重复时，曾因主键冲突整次 500 回滚；
+// 书签当前所在分类不在 payload 里（如其它客户端移走）或 payload 内 id 重复时，曾因主键冲突整次 500 回滚；
 // 删除被移动的文件夹也不能经 parent_id 级联删掉其它分类里、payload 未提及的子项。
 func TestPutData_BookmarkIDConflicts(t *testing.T) {
 	h := setupHandler(t)
@@ -521,8 +622,7 @@ func TestPutData_BookmarkIDConflicts(t *testing.T) {
 	}
 	// 旧标签页不知道分类 c：仍把 f（只含 k1）放在 a 里，且 l 同时出现在 a 和 b。
 	payload := `{"categories":[{"id":"a","title":"A","links":[{"id":"f","title":"F","type":"folder","children":[{"id":"k1","title":"K1","url":"https://k1.test"}]},{"id":"l","title":"L","url":"https://l.test"}]},{"id":"b","title":"B","links":[{"id":"l","title":"L","url":"https://l.test"}]}]}`
-	rec := httptest.NewRecorder()
-	h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+	rec := putCurrentData(t, h, bytes.NewBufferString(payload))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
 	}
@@ -551,8 +651,7 @@ func TestPutData_CategoryUpdatedAtPersisted(t *testing.T) {
 		`{"categories":[{"id":"c","title":"Old","updatedAt":100}]}`,
 		`{"categories":[{"id":"c","title":"New","updatedAt":200}]}`,
 	} {
-		rec := httptest.NewRecorder()
-		h.PutData()(rec, httptest.NewRequest("PUT", "/api/v1/data", bytes.NewBufferString(payload)))
+		rec := putCurrentData(t, h, bytes.NewBufferString(payload))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("PUT: %d: %s", rec.Code, rec.Body.String())
 		}

@@ -8,10 +8,10 @@ import type { ConfirmState } from '@/lib/types/monitor';
 import { req } from './admin-tabs';
 import TodosTab from './tabs/todos-tab';
 import BookmarksTab from './tabs/bookmarks-tab';
-import SettingsTab from './tabs/settings-tab';
 import LogsTab from './tabs/logs-tab';
 import GalleryTab from './tabs/gallery-tab';
 import BackupTab from './tabs/backup-tab';
+import SettingsTab from './tabs/settings-tab';
 
 vi.mock('@/lib/utils/api', () => ({ request: vi.fn() }));
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -66,6 +66,41 @@ describe('admin audit: req error text', () => {
   });
 });
 
+describe('admin audit: notification tests save first', () => {
+  it('stops after a failed save, surfaces its error, and releases the buttons', async () => {
+    routes['GET /api/v1/settings/monitor_notify'] = ok({ value: JSON.stringify({ enabled: true, apprise_url: 'https://notify.test/new', cooldown_minutes: 15 }) });
+    routes['PUT /api/v1/settings'] = fail(500, { error: 'Internal Server Error', message: '通知配置保存失败' });
+    await render(<SettingsTab />);
+    await click(button('发送测试'));
+    expect(sent('PUT', '/api/v1/settings')).toEqual({ monitor_notify: JSON.stringify({ enabled: true, apprise_url: 'https://notify.test/new', cooldown_minutes: 15 }) });
+    expect(call('POST', '/api/v1/admin/monitor/test-notify')).toBeUndefined();
+    expect(container.textContent).toContain('通知配置保存失败');
+    expect(container.textContent).not.toContain('测试通知已发送');
+    expect(button('发送测试').disabled).toBe(false);
+    expect(button('保存通知配置').disabled).toBe(false);
+  });
+
+  it('waits for the save to succeed before sending a test notification', async () => {
+    routes['GET /api/v1/settings/monitor_notify'] = ok({ value: JSON.stringify({ enabled: true, apprise_url: 'https://notify.test/new', cooldown_minutes: 15 }) });
+    await render(<SettingsTab />);
+    let finishSave!: (result: ApiResult<unknown>) => void;
+    vi.mocked(request).mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+    await click(button('发送测试'));
+    expect(call('PUT', '/api/v1/settings')).toBeDefined();
+    expect(call('POST', '/api/v1/admin/monitor/test-notify')).toBeUndefined();
+    expect(button('发送测试').disabled).toBe(true);
+    await act(async () => { finishSave(ok({ success: true })); });
+    await settle();
+    expect(vi.mocked(request).mock.calls.map(([, path, opts]) => `${opts?.method ?? 'GET'} ${path}`)).toEqual([
+      'GET /api/v1/settings/monitor_notify',
+      'PUT /api/v1/settings',
+      'POST /api/v1/admin/monitor/test-notify',
+    ]);
+    expect(container.textContent).toContain('测试通知已发送');
+    expect(button('发送测试').disabled).toBe(false);
+  });
+});
+
 describe('admin audit: row updates keep untouched fields', () => {
   it('toggling a todo sends its text and surfaces the failure message', async () => {
     routes['GET /api/v1/todos'] = ok([{ id: 't1', text: 'Buy milk', completed: false, createdAt: 1 }]);
@@ -85,13 +120,6 @@ describe('admin audit: row updates keep untouched fields', () => {
     expect(sent('PUT', '/api/v1/bookmarks/b1')).toEqual({ title: 'Old', url: 'https://a.example', icon: 'https://a.example/i.png', description: 'keep me' });
   });
 
-  it('saving the bot config keeps the loaded proxy address', async () => {
-    const config = { token: 'tok', chat_id: '1,2', proxy_url: 'http://10.0.0.1:7890' };
-    routes['GET /api/v1/settings/bot_config'] = ok({ value: JSON.stringify(config) });
-    await render(<SettingsTab />);
-    await click(button('保存 Bot 配置'));
-    expect(JSON.parse((sent('PUT', '/api/v1/settings') as { bot_config: string }).bot_config)).toEqual(config);
-  });
 });
 
 describe('admin audit: logs and destructive actions', () => {
@@ -115,30 +143,36 @@ describe('admin audit: logs and destructive actions', () => {
 
   it('recovers both import buttons when the file is not valid JSON', async () => {
     const showConfirm = confirmSpy();
+    const file = new File(['{not json'], 'bad.json');
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ message: '全量备份格式错误' }), { status: 400 }));
+    vi.stubGlobal('fetch', fetchMock);
     await render(<BackupTab showConfirm={showConfirm} />);
-    for (const input of container.querySelectorAll('input[type="file"]')) {
-      Object.defineProperty(input, 'files', { value: [{ text: async () => '{not json' }] });
-    }
+    const [site, full] = container.querySelectorAll('input[type="file"]');
+    Object.defineProperty(site, 'files', { value: [{ text: async () => '{not json' }] });
+    Object.defineProperty(full, 'files', { value: [file] });
     await click(button('恢复数据'));
     await click(button('恢复全量数据'));
     expect(showConfirm.mock.calls[0][0].description).toContain('合并');
     for (const [opts] of showConfirm.mock.calls) await act(async () => { await opts.onConfirm(); });
     expect(vi.mocked(request).mock.calls.filter(([, , o]) => o?.method === 'PUT' || o?.method === 'POST')).toEqual([]);
     expect(container.textContent).not.toContain('恢复中');
-    expect(container.textContent?.match(/文件不是有效的 JSON/g)).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/backup', expect.objectContaining({ method: 'POST', body: file }));
+    expect(container.textContent).toContain('文件不是有效的 JSON');
+    expect(container.textContent).toContain('全量备份格式错误');
   });
 
   it('resets site data by deleting every current id and reports the real result', async () => {
     const showConfirm = confirmSpy();
-    routes['GET /api/v1/data'] = ok({
+    routes['GET /api/v1/data'] = { ok: true, status: 200, headers: new Headers({ ETag: '"current"' }), data: {
       settings: { title: 'Mine' }, pinnedLinks: [{ id: 'p1', title: 'P', url: 'https://p.example' }],
       categories: [{ id: 'c1', title: 'A', links: [] }, { id: 'c2', title: 'B', links: [] }],
       todos: [{ id: 't1', text: 'x', completed: false }], notes: [{ id: 'n1', title: 'n', content: '' }],
-    });
+    } };
     await render(<BackupTab showConfirm={showConfirm} />);
     await click(button('清空站点数据'));
     await act(async () => { await showConfirm.mock.calls[0][0].onConfirm(); });
     const body = sent('PUT', '/api/v1/data');
+    expect(call('PUT', '/api/v1/data')?.[2]?.headers).toEqual({ 'If-Match': '"current"' });
     expect(body).toMatchObject({ pinnedLinks: [], deletedCategoryIds: ['c1', 'c2'], deletedTodoIds: ['t1'], deletedNoteIds: ['n1'] });
     // 新契约下空数组不再清表，不能再依赖 categories: []
     expect(body).not.toHaveProperty('categories');

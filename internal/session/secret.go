@@ -7,7 +7,7 @@ import (
 
 // SecretProvider 缓存 session_secret，避免每个请求都查一次库
 // （SQLite 单连接配置下，所有认证请求会在该查询上串行排队）。
-// 调用方在轮换密钥（登出/改密/初始化）后必须调用 Invalidate。
+// 调用方通过 Rotate 提交密钥变更，确保写入与缓存失效之间没有读取窗口。
 //
 // 并发正确性：Get 在锁外加载数据库，期间可能发生 Invalidate——
 // 用 generation 计数防护：加载前捕获代数，写回前比对；代数变化说明
@@ -47,6 +47,21 @@ func (p *SecretProvider) Get(ctx context.Context) string {
 	}
 	p.secret = loaded
 	return loaded
+}
+
+// Rotate serializes a persisted key change with cache reads.
+func (p *SecretProvider) Rotate(write func() error) error {
+	if p == nil {
+		return write()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	p.gen++
+	p.secret = ""
+	return nil
 }
 
 // Invalidate 丢弃缓存（密钥轮换后调用）。nil 接收者安全（可选依赖）。

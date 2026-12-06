@@ -129,6 +129,7 @@ function TabContent({ tab, showConfirm }: { tab: TabId; showConfirm: (opts: Omit
 
 function SetupScreen() {
   const [username, setUsername] = useState('');
+  const [bootstrapSecret, setBootstrapSecret] = useState('');
   const [pw1, setPw1] = useState('');
   const [pw2, setPw2] = useState('');
   const [msg, setMsg] = useState('');
@@ -139,13 +140,15 @@ function SetupScreen() {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (busy) return;
+    if (!bootstrapSecret) { setMsg('请输入服务端配置的初始化密钥'); return; }
     if (username.length < 2) { setMsg('用户名至少需要 2 个字符'); return; }
     if (pw1.length < 6) { setMsg('密码至少需要 6 位字符'); return; }
     if (pw1 !== pw2) { setMsg('两次输入的密码不一致'); return; }
     setBusy(true); setMsg('');
-    const { ok, data } = await req('POST', `${API}/auth/setup`, { username, password: pw1 });
+    const { ok, data } = await req<{ message?: string; error?: string }>('POST', `${API}/auth/setup`, { username, password: pw1, bootstrapSecret });
     if (ok) location.reload();
-    else { setBusy(false); setMsg((data as { error?: string }).error || '配置失败'); }
+    else { setBusy(false); setMsg(data?.message || data?.error || '配置失败'); }
   };
 
   return (
@@ -158,6 +161,12 @@ function SetupScreen() {
         </div>
 
         <form onSubmit={handleSubmit}>
+          <div className="setup-field">
+            <label htmlFor="setup-bootstrap-secret" className="setup-label">初始化密钥</label>
+            <input id="setup-bootstrap-secret" type="password" value={bootstrapSecret}
+              onChange={e => setBootstrapSecret(e.target.value)} placeholder="服务端配置的初始化密钥"
+              autoComplete="off" required className="pw-input" />
+          </div>
           <div className="setup-field">
             <label htmlFor="setup-user" className="setup-label">
               <Key className="icon-xs" /> 管理员用户名
@@ -281,7 +290,7 @@ function LoginScreen() {
 
 async function doLogout() {
   await req('POST', `${API}/auth/logout`);
-  // 清除本浏览器持久化的敏感数据（笔记/待办/AI 对话/同步基线）
+  // 清除本浏览器持久化的敏感数据（笔记/待办/同步基线）
   clearSensitiveLocalData();
   location.reload();
 }

@@ -63,13 +63,15 @@ describe('/docker logs', () => {
   it('aborts as soon as the palette signal fires', async () => {
     const palette = new AbortController();
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse(['data: booting\n\n']));
-    const { ctx, last } = makeCtx(palette.signal);
+    const { ctx } = makeCtx(palette.signal);
+    const setGroups = vi.spyOn(ctx, 'setGroups');
     const done = docker(['logs', 'nginx'], ctx);
     await new Promise(resolve => setTimeout(resolve, 20));
     palette.abort();
     await done;
     expect(signalOf(fetchMock).aborted).toBe(true);
-    expect(last().items[0].title).toBe('booting');
+    expect(setGroups).not.toHaveBeenCalled();
+    expect(ctx.setLoading).not.toHaveBeenCalled();
   });
 
   it('shows only frame content for a stopped container', async () => {
@@ -80,7 +82,52 @@ describe('/docker logs', () => {
   });
 });
 
-describe('/docker', () => {
+describe('/docker cancellation', () => {
+  it.each([{ args: [] }, { args: ['logs', 'nginx'] }, { args: ['restart', 'nginx'] }])('does not request or update UI with an already-aborted signal: %j', async ({ args }) => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ success: true }));
+    const { ctx } = makeCtx(controller.signal);
+    const setGroups = vi.spyOn(ctx, 'setGroups');
+    await docker(args, ctx);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(setGroups).not.toHaveBeenCalled();
+    expect(ctx.setLoading).not.toHaveBeenCalled();
+    expect(ctx.closePalette).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('checks cancellation after the toast import before starting an action', async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ success: true }));
+    const { ctx } = makeCtx(controller.signal);
+    const done = docker(['stop', 'nginx'], ctx);
+    controller.abort();
+    await done;
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(ctx.setLoading).not.toHaveBeenCalled();
+  });
+
+  it('aborts an in-flight action and suppresses late notifications and closing', async () => {
+    const controller = new AbortController();
+    let resolveAction!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(resolve => { resolveAction = resolve; }));
+    const { ctx } = makeCtx(controller.signal);
+    const done = docker(['restart', 'nginx'], ctx);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    controller.abort();
+    resolveAction(json({ success: true }));
+    await done;
+    expect(signalOf(fetchMock).aborted).toBe(true);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(ctx.closePalette).not.toHaveBeenCalled();
+    expect(ctx.setLoading).not.toHaveBeenCalled();
+  });
+});
+
+ describe('/docker', () => {
   it('lists containers using the { stats } response shape', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async input => String(input).endsWith('/containers')
       ? json({ containers: [{ id: 'c1', name: '/nginx', image: 'library/nginx:latest', state: 'running' }] })

@@ -18,7 +18,6 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.f
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }));
 vi.mock('@/lib/hooks/use-backend-check', () => ({ useBackendCheck: () => {} }));
 vi.mock('@/lib/hooks/use-auth-status', () => ({ useAuthStatus: () => {} }));
-vi.mock('@/components/features/ai-panel', () => ({ AIPanel: () => null }));
 vi.mock('@/components/features/ssh-terminal', async () => {
   const { useEffect } = await import('react');
   return {
@@ -49,7 +48,7 @@ vi.mock('@/components/nav/settings/add-link-tab', () => ({
 
 const remote: DataSchema = { ...structuredClone(DEFAULT_DATA), settings: { ...DEFAULT_DATA.settings, title: 'remote' },
   categories: [{ id: 'cat', title: 'Bookmarks', links: [{ id: 'a', title: 'Saved', url: 'https://a.test' }, { id: 'b', title: 'Other', url: 'https://b.test' }] }] };
-const adapter = { load: vi.fn(), save: vi.fn() };
+const adapter = { load: vi.fn(), save: vi.fn(), loadSnapshot: vi.fn(), saveSnapshot: vi.fn() };
 let root: Root;
 let container: HTMLDivElement;
 
@@ -71,8 +70,11 @@ beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   localStorage.clear();
   useUIStore.setState({ deployMode: 'backend', backendAvailable: true, authLoggedIn: true, isSettingsOpen: false, activePanel: null });
+  sessionStorage.clear();
   adapter.load.mockReset().mockResolvedValue(structuredClone(remote));
+  adapter.loadSnapshot.mockReset().mockResolvedValue({ data: structuredClone(remote), etag: '"old"' });
   adapter.save.mockReset().mockResolvedValue(true);
+  adapter.saveSnapshot.mockReset().mockImplementation(async (data: DataSchema) => await adapter.save(data) ? '"new"' : null);
   vi.mocked(createAdapter).mockResolvedValue(adapter);
   container = document.createElement('div');
   document.body.append(container);

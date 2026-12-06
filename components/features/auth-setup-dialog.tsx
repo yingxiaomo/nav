@@ -11,6 +11,7 @@ interface Props {
 export function AuthSetupDialog({ baseUrl }: Props) {
   const [state, setState] = useState<'loading' | 'uninitialized' | 'ready'>('loading');
   const [username, setUsername] = useState('');
+  const [bootstrapSecret, setBootstrapSecret] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
@@ -24,6 +25,8 @@ export function AuthSetupDialog({ baseUrl }: Props) {
   }, [baseUrl]);
 
   const handleSetup = async () => {
+    if (busy) return;
+    if (!bootstrapSecret) { setError('请输入服务端配置的初始化密钥'); return; }
     if (username.trim().length < 2) { setError('用户名至少 2 个字符'); return; }
     if (password.length < 6) { setError('密码至少 6 位'); return; }
     if (password !== confirm) { setError('两次密码不一致'); return; }
@@ -32,7 +35,7 @@ export function AuthSetupDialog({ baseUrl }: Props) {
     try {
       // 1. 设置管理员账号（后端 setup 成功即自动签发会话，无需再单独登录）
       const sr = await request<{ error?: string; message?: string }>(baseUrl, '/api/v1/auth/setup', {
-        method: 'POST', body: { username: username.trim(), password },
+        method: 'POST', body: { username: username.trim(), password, bootstrapSecret },
       });
       if (!sr.ok) {
         // 错误体为 {error: 英文状态文本, message: 中文说明}，优先展示中文说明
@@ -42,14 +45,17 @@ export function AuthSetupDialog({ baseUrl }: Props) {
       }
       // 2. 把前端数据同步到后端（避免刷新后红点）。PUT 只 upsert、不带 deleted*Ids，
       // 不会删除后端数据；账号已建好，本地数据损坏也不能卡在弹窗里
-      const localRaw = localStorage.getItem('clean-nav-local-data');
-      if (localRaw) {
-        try {
-          await apiWrite(baseUrl, '/api/v1/data', { method: 'PUT', body: JSON.parse(localRaw) });
-        } catch { /* 本地数据损坏则跳过同步 */ }
-      }
+      try {
+        const localRaw = localStorage.getItem('clean-nav-local-data');
+        if (localRaw) {
+          const body = JSON.parse(localRaw);
+          const snapshot = await request(baseUrl, '/api/v1/data');
+          const etag = snapshot.ok && snapshot.headers?.get('ETag');
+          if (etag) await apiWrite(baseUrl, '/api/v1/data', { method: 'PUT', headers: { 'If-Match': etag }, body });
+        }
+      } catch { /* 本地数据不可用则跳过同步 */ }
 
-      // 4. 刷新页面
+      // 3. 刷新页面
       window.location.reload();
     } catch {
       setError('网络错误，请检查后端是否已启动');
@@ -73,6 +79,16 @@ export function AuthSetupDialog({ baseUrl }: Props) {
         </div>
 
         <div className="space-y-2.5">
+          <input
+            type="password"
+            value={bootstrapSecret}
+            onChange={e => setBootstrapSecret(e.target.value)}
+            placeholder="服务端配置的初始化密钥"
+            aria-label="初始化密钥"
+            autoComplete="off"
+            className="w-full px-3 py-2 rounded-xl text-sm bg-muted/50 border border-border/40 text-foreground placeholder:text-muted-foreground/40 outline-none focus:border-border/80 transition-colors"
+            onKeyDown={e => e.key === 'Enter' && handleSetup()}
+          />
           <input
             type="text"
             value={username}
@@ -115,7 +131,7 @@ export function AuthSetupDialog({ baseUrl }: Props) {
           <button
             className="w-full py-2 rounded-xl text-sm font-medium text-white transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5"
             style={{ background: '#6366f1' }}
-            disabled={busy || !username || !password || !confirm}
+            disabled={busy || !bootstrapSecret || !username || !password || !confirm}
             onClick={handleSetup}
           >
             {busy ? <><Loader2 className="size-4 animate-spin" /> 初始化中...</> : <><Lock className="size-4" /> 初始化并登录</>}

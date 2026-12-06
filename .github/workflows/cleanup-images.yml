@@ -15,6 +15,9 @@ permissions:
 jobs:
   cleanup:
     name: Clean up old versions
+    concurrency:
+      group: ghcr-nav-mutable
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

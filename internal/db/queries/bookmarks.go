@@ -30,7 +30,7 @@ func scanBookmark(scanner interface {
 	return nil
 }
 
-func GetBookmarksByCategory(ctx context.Context, db *sql.DB, categoryID string) ([]model.Bookmark, error) {
+func GetBookmarksByCategory(ctx context.Context, db queryer, categoryID string) ([]model.Bookmark, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT `+bookmarkCols+` FROM bookmarks WHERE category_id = ? ORDER BY "order" ASC`,
 		categoryID)

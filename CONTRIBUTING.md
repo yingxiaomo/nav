@@ -9,7 +9,7 @@ Clean Nav 是一个**极简 Homelab 导航页**，工程决策始终以**轻量�
 关键的架构约束：
 
 - **前端是一个可独立部署的项目**：`next build`（`output: export`）产出纯静态站，可托管到 GitHub Pages 等任意静态托管。此形态下仅纯前端功能可用——书签管理、`localStorage` 持久化、云同步适配器（GitHub / Gist / S3 / WebDAV / Dropbox / Google Drive）。
-- **后端只是 Docker 全合一部署的增强**，不是前端的依赖。Go 后端提供 SQLite 持久化、监控、Docker 管理、SSH、Telegram Bot 等增强能力。
+- **后端只是 Docker 全合一部署的增强**，不是前端的依赖。Go 后端提供 SQLite 持久化、监控、Docker 管理和 SSH 等增强能力。
 - **改动前端时，任何变更都不得让静态导出功能退化。** 验证方式：`npx next build` 应成功产出 `out/`。
 
 三种部署形态：
@@ -43,8 +43,7 @@ internal/       Go 后端
   ├─ service/   业务逻辑（monitor / docker / parser / wol / sysinfo）
   ├─ remote/    SSH 执行 + 主机密钥 TOFU
   ├─ secret/    敏感字段静态加密（NAV_SECRET_KEY）
-  ├─ notify/    监控告警（Apprise 后端）
-  └─ tgbot/     Telegram Bot
+  └─ notify/    监控告警（Apprise 后端）
 ```
 
 ## 四、本地开发

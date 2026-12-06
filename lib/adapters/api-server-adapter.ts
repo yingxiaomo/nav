@@ -1,10 +1,15 @@
 import { DataSchema, type LinkItem } from "../types/types";
 import type { ApiServerSettings, StorageAdapter } from "./types";
+import { deepEqual } from '../utils/common';
 
 export interface ApiServerSaveMetadata {
   deletedCategoryIds?: string[];
   deletedTodoIds?: string[];
   deletedNoteIds?: string[];
+}
+
+export class NavDataConflict extends Error {
+  constructor() { super('服务器数据已更新，请先保留草稿，再重新加载最新数据'); }
 }
 
 export class ApiServerAdapter implements StorageAdapter {
@@ -31,13 +36,17 @@ export class ApiServerAdapter implements StorageAdapter {
   }
 
   async load(): Promise<DataSchema> {
-    const res = await this.request('/api/v1/data');
+    return (await this.loadSnapshot()).data;
+  }
+
+  async loadSnapshot(): Promise<{ data: DataSchema; etag: string | null }> {
+    const res = await this.request('/api/v1/data', { cache: 'no-store' });
     // 401/5xx/SPA 回退的 HTML 都是加载失败：返回 null 会被当成"没有数据"，随后用本地旧数据覆盖后端
     if (!res.ok || !ApiServerAdapter.isJsonResponse(res)) {
       const body = await res.json().catch(() => null) as { message?: string } | null;
       throw new Error(body?.message || `后端数据加载失败 (${res.status})`);
     }
-    return res.json() as Promise<DataSchema>;
+    return { data: await res.json() as DataSchema, etag: res.headers.get('ETag') };
   }
 
   /**
@@ -48,40 +57,43 @@ export class ApiServerAdapter implements StorageAdapter {
     return (res.headers.get('content-type') || '').includes('application/json');
   }
 
-  async save(data: DataSchema, metadata?: ApiServerSaveMetadata): Promise<boolean> {
+  async save(data: DataSchema, base?: { data: DataSchema; etag: string }): Promise<boolean> {
+    return base ? !!await this.saveSnapshot(data, base.data, base.etag) : false;
+  }
+
+  async saveSnapshot(data: DataSchema, base: DataSchema, etag: string, metadata?: ApiServerSaveMetadata): Promise<string | null> {
     const orderedLinks = (items: LinkItem[]): LinkItem[] => items.map((item, order) => ({
       ...item,
       order,
       ...(item.children ? { children: orderedLinks(item.children) } : {}),
     }));
-    const payload: DataSchema & ApiServerSaveMetadata = {
-      ...data,
-      categories: data.categories.map((category, order) => ({
-        ...category,
-        order,
-        links: orderedLinks(category.links),
-      })),
-    };
-    for (const [field, deletedField] of [
-      ['categories', 'deletedCategoryIds'], ['todos', 'deletedTodoIds'], ['notes', 'deletedNoteIds'],
+    const orderedCategories = (snapshot: DataSchema) => snapshot.categories.map((category, order) => ({
+      ...category, order, links: orderedLinks(category.links),
+    }));
+    const payload: Record<string, unknown> = {};
+    const settings = Object.fromEntries(Object.entries(data.settings).filter(([key, value]) =>
+      !deepEqual(value, base.settings[key as keyof DataSchema['settings']]),
+    ));
+    if (Object.keys(settings).length) payload.settings = settings;
+    if (!deepEqual(data.pinnedLinks ?? [], base.pinnedLinks ?? [])) payload.pinnedLinks = data.pinnedLinks ?? [];
+    for (const [field, deletedField, items, previous] of [
+      ['categories', 'deletedCategoryIds', orderedCategories(data), orderedCategories(base)],
+      ['todos', 'deletedTodoIds', data.todos, base.todos],
+      ['notes', 'deletedNoteIds', data.notes, base.notes],
     ] as const) {
-      const items = payload[field];
-      if (!Array.isArray(items)) continue;
-      // 同一 id 只 upsert 一次，且不能同时删除；缺失数组不代表清空。
-      const unique = [...new Map(items.map(item => [item.id, item])).values()];
-      Object.assign(payload, { [field]: unique });
-      if (metadata?.[deletedField]) {
-        const ids = new Set(unique.map(item => item.id));
-        payload[deletedField] = [...new Set(metadata[deletedField])].filter(id => !ids.has(id));
-      }
+      if (!items) continue;
+      const unique = new Map(items.map(item => [item.id, item]));
+      const old = new Map(previous?.map(item => [item.id, item]));
+      const changed = [...unique.values()].filter(item => !deepEqual(item, old.get(item.id)));
+      if (changed.length) payload[field] = changed;
+      const deleted = (metadata?.[deletedField] ?? [...old.keys()]).filter(id => !unique.has(id));
+      if (deleted.length) payload[deletedField] = [...new Set(deleted)];
     }
-    try {
-      const res = await this.request('/api/v1/data', { method: 'PUT', body: JSON.stringify(payload) });
-      return res.ok && ApiServerAdapter.isJsonResponse(res);
-    } catch (err) {
-      console.warn('[ApiServerAdapter] save failed:', err);
-      return false;
-    }
+    const res = await this.request('/api/v1/data', {
+      method: 'PUT', headers: { 'If-Match': etag }, body: JSON.stringify(payload),
+    }).catch(() => null);
+    if (res?.status === 412 || res?.status === 428) throw new NavDataConflict();
+    return res?.ok && ApiServerAdapter.isJsonResponse(res) ? res.headers.get('ETag') : null;
   }
 
   async testConnection(): Promise<void> {

@@ -3,7 +3,7 @@
 import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { req, API, ConfirmState } from '../admin-tabs';
+import { API, ConfirmState } from '../admin-tabs';
 import { request } from '@/lib/utils/api';
 import { Download, Upload, RefreshCw, Trash2, Server, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -39,9 +39,14 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
       onConfirm: async () => {
         setImporting(true); setImportMsg('');
         try {
-          const text = await file.text();
-          const { ok, data } = await req('PUT', `${API}/data`, JSON.parse(text));
-          setImportMsg(ok ? '✅ 已恢复' : `❌ ${(data as { error?: string }).error || '导入失败'}`);
+          const body: unknown = JSON.parse(await file.text());
+          const current = await request(null, `${API}/data`);
+          const etag = current.ok && current.headers?.get('ETag');
+          if (!etag) { setImportMsg('❌ 无法读取当前站点数据版本'); return; }
+          const result = await request<{ error?: string; message?: string }>(null, `${API}/data`, {
+            method: 'PUT', body, headers: { 'If-Match': etag },
+          });
+          setImportMsg(result.ok ? '✅ 已恢复' : `❌ ${result.data?.message || result.data?.error || '导入失败'}`);
         } catch {
           setImportMsg('❌ 文件不是有效的 JSON');
         } finally {
@@ -60,31 +65,41 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
       onConfirm: async () => {
         // PUT /data 是增量合并，空数组不会清表；先取当前全部 ID 再显式删除（书签随分类级联删除）
         type Ids = { id: string }[] | undefined;
-        const cur = await req<{ error?: string; categories?: Ids; todos?: Ids; notes?: Ids }>('GET', `${API}/data`);
-        if (!cur.ok) { toast.error(cur.data.error || '读取站点数据失败'); return; }
+        const cur = await request<{ error?: string; message?: string; categories?: Ids; todos?: Ids; notes?: Ids }>(null, `${API}/data`);
+        const etag = cur.ok && cur.headers?.get('ETag');
+        if (!cur.ok || !etag) { toast.error(cur.data?.message || cur.data?.error || '读取站点数据失败'); return; }
         const ids = (list: Ids) => (list ?? []).map(x => x.id);
-        const { ok, data } = await req<{ error?: string }>('PUT', `${API}/data`, {
-          settings: { title: 'Clean Nav', wallpaper: '', wallpaperType: 'local', wallpaperList: [], blurLevel: 'medium' },
-          pinnedLinks: [],
-          deletedCategoryIds: ids(cur.data.categories),
-          deletedTodoIds: ids(cur.data.todos),
-          deletedNoteIds: ids(cur.data.notes),
+        const { ok, data } = await request<{ error?: string; message?: string }>(null, `${API}/data`, {
+          method: 'PUT', headers: { 'If-Match': etag }, body: {
+            settings: { title: 'Clean Nav', wallpaper: '', wallpaperType: 'local', wallpaperList: [], blurLevel: 'medium' },
+            pinnedLinks: [],
+            deletedCategoryIds: ids(cur.data.categories),
+            deletedTodoIds: ids(cur.data.todos),
+            deletedNoteIds: ids(cur.data.notes),
+          },
         });
         if (ok) toast.success('站点数据已清空');
-        else toast.error(data.error || '清空失败');
+        else toast.error(data?.message || data?.error || '清空失败');
       },
     });
   };
 
   const handleServerExport = async () => {
-    const res = await request<unknown>(null, `${API}/admin/backup`);
-    if (!res.ok) return;
-    const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `nav-server-full-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    try {
+      const res = await fetch(`${API}/admin/backup`, { cache: 'no-store' });
+      if (!res.ok) {
+        const error: { message?: string } | null = await res.json().catch(() => null);
+        toast.error(error?.message || (res.status === 413 ? '全量备份超过 10 MiB' : '导出全量备份失败'));
+        return;
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await res.blob());
+      a.download = `nav-server-full-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch {
+      toast.error('导出全量备份失败');
+    }
   };
 
   const handleServerImport = async () => {
@@ -92,22 +107,26 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
     if (!file) return;
     showConfirm({
       title: '恢复全量备份',
-      description: '全量恢复将覆盖所有数据（包括监控目标和管理员配置），确定？',
+      description: '全量恢复将覆盖站点数据与监控目标，但保留管理员登录，确定？',
       variant: 'destructive',
       confirmText: '恢复',
       onConfirm: async () => {
         setSvrImporting(true); setSvrMsg('');
         try {
-          const text = await file.text();
-          const { ok, data } = await req('POST', `${API}/admin/backup`, JSON.parse(text));
-          if (ok) {
-            const warn = (data as { warning?: string }).warning;
-            setSvrMsg(warn ? `✅ 已恢复（注意: ${warn}）` : '✅ 已恢复（管理员密码等内部密钥已保留）');
+          const res = await fetch(`${API}/admin/backup`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: file,
+          });
+          const data: { warning?: string; message?: string } | null = await res.json().catch(() => null);
+          if (res.ok) {
+            const warn = data?.warning;
+            setSvrMsg(warn ? `✅ 已恢复（注意: ${warn}）` : '✅ 已恢复（管理员登录已保留）');
           } else {
-            setSvrMsg(`❌ ${(data as { error?: string }).error || '恢复失败'}`);
+            setSvrMsg(`❌ ${data?.message || (res.status === 413 ? '全量备份超过 10 MiB' : '恢复失败')}`);
           }
         } catch {
-          setSvrMsg('❌ 文件不是有效的 JSON');
+          setSvrMsg('❌ 无法连接后端');
         } finally {
           setSvrImporting(false);
         }
@@ -190,7 +209,7 @@ export default function BackupTab({ showConfirm }: { showConfirm: (opts: Omit<Co
           <span>恢复全量备份</span>
         </h3>
         <p className="text-xs text-muted-foreground mb-2">
-          覆盖所有数据，<strong>管理员密码和 API 令牌等内部密钥会保留</strong>
+          覆盖站点数据与监控目标，<strong>管理员登录会保留</strong>。仅支持不超过 10 MiB 的全量备份。
         </p>
         <input ref={svrFileRef} type="file" accept=".json" className="text-xs mb-2 block" />
         <Button variant="destructive" size="sm" disabled={svrImporting} onClick={handleServerImport}>

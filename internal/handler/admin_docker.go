@@ -132,9 +132,10 @@ func (h *Handler) DockerLogs() http.HandlerFunc {
 		}()
 
 		for line := range lines {
-			// 去除行尾换行符，避免在 SSE 中作为可见字符显示
-			cleaned := strings.TrimRight(line, "\n\r")
-			if err := writeEvent("data: " + cleaned + "\n\n"); err != nil {
+			// Docker 帧可含多行；每行都必须是 data 字段，避免丢行或注入 SSE 事件。
+			cleaned := strings.ReplaceAll(strings.ReplaceAll(line, "\r\n", "\n"), "\r", "\n")
+			cleaned = strings.TrimRight(cleaned, "\n")
+			if err := writeEvent("data: " + strings.ReplaceAll(cleaned, "\n", "\ndata: ") + "\n\n"); err != nil {
 				slog.Info("日志流写入失败，断开慢客户端", "container", name, "error", err)
 				return
 			}

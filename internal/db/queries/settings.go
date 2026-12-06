@@ -5,7 +5,11 @@ import (
 	"database/sql"
 )
 
-func GetAllSettings(ctx context.Context, db *sql.DB) (map[string]string, error) {
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func GetAllSettings(ctx context.Context, db queryer) (map[string]string, error) {
 	rows, err := db.QueryContext(ctx, "SELECT key, value FROM settings")
 	if err != nil {
 		return nil, err

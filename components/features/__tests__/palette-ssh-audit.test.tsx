@@ -70,18 +70,6 @@ describe('CommandPalette', () => {
     expect(useUIStore.getState()).toMatchObject({ isCommandPaletteOpen: false, activePanel: 'ssh' });
   });
 
-  it('shows the /ai answer on multiple lines and selecting it does not rewrite the query', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ reply: 'restart nginx\n第二行' }));
-    await type('/ai hi');
-    await key('Enter');
-    await vi.waitFor(() => expect(container.textContent).toContain('第二行'));
-    const answer = [...container.querySelectorAll('div')].find(d => d.children.length === 0 && d.textContent === 'restart nginx\n第二行')!;
-    expect(answer.className).toContain('whitespace-pre-wrap');
-    await act(async () => { answer.closest('button')!.click(); });
-    expect(input().value).toBe('/ai hi');
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
   it('runs no-arg /wol and wakes the picked device instead of rewriting it to /docker', async () => {
     const targets = () => json({ targets: [{ id: 't1', name: 'NAS', mac: 'AA:BB:CC:DD:EE:FF' }] });
     const fetchMock = vi.spyOn(globalThis, 'fetch')
@@ -93,6 +81,81 @@ describe('CommandPalette', () => {
     await vi.waitFor(() => expect(toast.success).toHaveBeenCalledWith('已发送 WOL 唤醒包到 NAS'));
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/monitor/wol/t1', expect.objectContaining({ method: 'POST' }));
     expect(input()?.value ?? '').not.toContain('/docker');
+  });
+
+  it('shows multiline Docker logs without rewriting the command when output is selected', async () => {
+    const stream = 'data: start is just log text\ndata: \ndata: event: end\ndata: fixture-beta\n\nevent: end\ndata: \n\n';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream));
+    await type('/docker logs nginx');
+    await key('Enter');
+    await vi.waitFor(() => expect(container.textContent).toContain('日志: nginx'));
+    const output = container.querySelector<HTMLElement>('.whitespace-pre-wrap')!;
+    expect(output.textContent).toBe('start is just log text\n\nevent: end\nfixture-beta');
+    await act(async () => output.closest('button')!.click());
+    expect(input().value).toBe('/docker logs nginx');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['NAS uptime', 'NAS'])('does not execute or open SSH after delayed aliases resolve on close: %s', async args => {
+    let resolveAliases!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(input => String(input).endsWith('/checks')
+      ? new Promise(resolve => { resolveAliases = resolve; })
+      : Promise.resolve(json({ value: '', output: 'late output' })));
+    const openSSH = vi.spyOn(useUIStore.getState(), 'openSSHConnection');
+    await type('/ssh ' + args);
+    await key('Enter');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await act(async () => useUIStore.setState({ isCommandPaletteOpen: false }));
+    await act(async () => resolveAliases(json({ targets: [{ name: 'NAS', url: '10.0.0.2', sshUser: 'root', sshPass: 'x' }] })));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(openSSH).not.toHaveBeenCalled();
+    expect((fetchMock.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(true);
+  });
+
+  it('aborts in-flight SSH exec and ignores its late result after reopening', async () => {
+    let resolveExec!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(input => {
+      if (String(input).endsWith('/checks')) return Promise.resolve(json({ targets: [{ name: 'NAS', url: '10.0.0.2', sshUser: 'root', sshPass: 'x' }] }));
+      if (String(input).endsWith('/device_config')) return Promise.resolve(json({ value: '' }));
+      return new Promise(resolve => { resolveExec = resolve; });
+    });
+    await type('/ssh NAS uptime');
+    await key('Enter');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    await act(async () => useUIStore.setState({ isCommandPaletteOpen: false }));
+    expect((fetchMock.mock.calls[2][1] as RequestInit).signal?.aborted).toBe(true);
+    await act(async () => useUIStore.setState({ isCommandPaletteOpen: true }));
+    expect(container.textContent).not.toContain('执行中...');
+    await act(async () => resolveExec(json({ output: 'late SSH output' })));
+    expect(container.textContent).not.toContain('late SSH output');
+  });
+
+  it.each(['start', 'stop', 'restart', 'logs'])('executes selected Docker %s for an action-named container', async action => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      if (String(input).endsWith('/containers')) return json({ containers: [{ id: 'c1', name: '/restart', image: 'nginx', state: 'running' }] });
+      if (String(input).endsWith('/stats')) return json({ stats: [] });
+      if (String(input).includes('/logs/')) return new Response('data: selected logs\n\nevent: end\n\n');
+      return json({ success: true });
+    });
+    await type('/docker');
+    await key('Enter');
+    await vi.waitFor(() => expect(container.textContent).toContain('Docker 容器'));
+    await key('Enter');
+    expect(container.textContent).toContain('Docker 操作');
+    const labels = ['启动容器', '停止容器', '重启容器', '查看日志'];
+    const index = [...container.querySelectorAll('button')].findIndex(b => b.textContent?.includes(labels[['start', 'stop', 'restart', 'logs'].indexOf(action)]));
+    for (let i = 0; i < index; i++) await key('ArrowDown');
+    await key('Enter');
+    const destination = action === 'logs' ? '/api/v1/admin/docker/logs/restart' : `/api/v1/admin/docker/restart/${action}`;
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledWith(destination, expect.anything()));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves typed action-first Docker syntax', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ success: true }));
+    await type('/docker stop restart');
+    await key('Enter');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/docker/restart/stop', expect.objectContaining({ method: 'POST' })));
   });
 
   it('aborts a running /docker logs stream when the palette closes', async () => {

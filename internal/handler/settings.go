@@ -116,11 +116,6 @@ func (h *Handler) UpdateSettings() http.HandlerFunc {
 		if v, ok := body["monitor_notify"]; ok {
 			h.reloadNotifier(v)
 		}
-		// Bot/AI 配置变更需重启进程生效（启动时读取；TG Bot 不做热重载，
-		// 避免为一次性场景维护 goroutine 生命周期）
-		if _, hasBot := body["bot_config"]; hasBot {
-			slog.Info("TG Bot 配置已更新，重启后生效")
-		}
 		model.RespondJSON(w, http.StatusOK, map[string]any{"success": true})
 	}
 }

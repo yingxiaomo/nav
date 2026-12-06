@@ -5,11 +5,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useNavData, LOCAL_DATA_KEY } from '../use-nav-data';
 import { useStorageConfig } from '../use-storage-config';
+import { NavDataConflict, type ApiServerAdapter } from '@/lib/adapters/api-server-adapter';
 import { createAdapter, STORAGE_CONFIG_KEY } from '@/lib/adapters/storage';
 import { DEFAULT_DATA, type DataSchema } from '@/lib/types/types';
 import { useUIStore } from '@/lib/stores';
 import { SettingsDialog } from '@/components/nav/settings/settings-dialog';
-import { clearSensitiveLocalData } from '@/lib/utils/local-cleanup';
+import { API_DRAFT_KEY, clearSensitiveLocalData } from '@/lib/utils/local-cleanup';
 import { toast } from 'sonner';
 
 vi.mock('@/lib/adapters/storage', async (original) => ({
@@ -56,7 +57,12 @@ let container: HTMLDivElement;
 let client: QueryClient;
 let nav: ReturnType<typeof useNavData>;
 let storage: ReturnType<typeof useStorageConfig>;
-const adapter = { load: vi.fn(), save: vi.fn(), testConnection: vi.fn() };
+let apiETag: string;
+const adapter = {
+  load: vi.fn(), save: vi.fn(), testConnection: vi.fn(),
+  loadSnapshot: vi.fn<ApiServerAdapter['loadSnapshot']>(),
+  saveSnapshot: vi.fn<ApiServerAdapter['saveSnapshot']>(),
+};
 
 function Harness({ dialog = false }: { dialog?: boolean }) {
   const navState = useNavData([]);
@@ -113,10 +119,23 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   localStorage.clear();
+  sessionStorage.clear();
   useUIStore.setState({ deployMode: 'backend', backendAvailable: true, authLoggedIn: true, isSettingsOpen: false });
   adapter.load.mockReset().mockResolvedValue(fixture());
   adapter.save.mockReset().mockResolvedValue(true);
-  vi.mocked(createAdapter).mockResolvedValue(adapter);
+  apiETag = '"v1"';
+  adapter.loadSnapshot.mockReset().mockImplementation(async () => ({
+    data: await adapter.load(), etag: useUIStore.getState().authLoggedIn ? apiETag : '"public"',
+  }));
+  adapter.saveSnapshot.mockReset().mockImplementation(async (data, _base, etag, metadata) => {
+    if (!useUIStore.getState().authLoggedIn) return null;
+    if (etag !== apiETag) throw new NavDataConflict();
+    if (!await adapter.save(data, metadata)) return null;
+    adapter.load.mockResolvedValue(structuredClone(data));
+    apiETag = `"v${adapter.saveSnapshot.mock.calls.length + 1}"`;
+    return apiETag;
+  });
+  vi.mocked(createAdapter).mockReset().mockResolvedValue(adapter);
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   container = document.createElement('div');
   document.body.append(container);
@@ -215,8 +234,9 @@ describe('nav audit: snapshot readiness and storage selection', () => {
     await mount();
     const snapshot = { ...nav.data, categories: [], todos: [], notes: [] };
     await act(async () => { await nav.handleSave(snapshot); });
-    expect(adapter.save).toHaveBeenCalledWith(snapshot, { deletedCategoryIds: ['cat'], deletedTodoIds: ['todo'], deletedNoteIds: ['note'] });
-    expect(adapter.save.mock.calls[0][1]).not.toHaveProperty('replace');
+    expect(adapter.saveSnapshot).toHaveBeenCalledWith(snapshot, fixture(), '"v1"', {
+      deletedCategoryIds: ['cat'], deletedTodoIds: ['todo'], deletedNoteIds: ['note'],
+    });
   });
 });
 
@@ -240,8 +260,63 @@ describe('nav audit: edits made during a save', () => {
     expect(nav.data.settings.title).toBe('newer edit');
     expect(nav.hasUnsavedChanges).toBe(true);
     expect(nav.syncError).toBe(false);
-    expect(JSON.parse(localStorage.getItem(LOCAL_DATA_KEY)!).settings.title).toBe('newer edit');
-    if (result === 'success') expect(JSON.parse(localStorage.getItem('clean-nav-sync-data')!).settings.title).toBe('submitted');
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+    expect(localStorage.getItem('clean-nav-sync-data')).toBeNull();
+    const draft = JSON.parse(sessionStorage.getItem(API_DRAFT_KEY)!);
+    expect(draft.data.settings.title).toBe('newer edit');
+    expect(draft.etag).toBe(result === 'success' ? '"v2"' : '"v1"');
+  });
+});
+
+describe('nav audit: per-tab API drafts', () => {
+  async function reloadTab() {
+    await act(async () => root.unmount());
+    client.clear();
+    root = createRoot(container);
+    await mount();
+  }
+
+  it('restores an unsaved edit after a same-tab reload with the same ETag', async () => {
+    await mount();
+    await act(async () => nav.setData(fixture('draft in this tab')));
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toContain('draft in this tab');
+
+    await reloadTab();
+    expect(nav.data.settings.title).toBe('draft in this tab');
+    expect(nav.hasUnsavedChanges).toBe(true);
+    expect(nav.syncError).toBe(false);
+    expect(adapter.saveSnapshot).not.toHaveBeenCalled();
+    await act(async () => { expect(await nav.handleSave(nav.data)).toBe(true); });
+    expect(adapter.saveSnapshot.mock.calls[0][2]).toBe('"v1"');
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+  });
+
+  it('does not retry or rebase a conflicting draft after a same-tab reload', async () => {
+    await mount();
+    await act(async () => nav.setData(fixture('uncommitted edit')));
+    const savedDraft = sessionStorage.getItem(API_DRAFT_KEY);
+    expect(savedDraft).toContain('uncommitted edit');
+
+    adapter.load.mockResolvedValue(fixture('external update'));
+    apiETag = '"external"';
+    await act(async () => { expect(await nav.handleSave(nav.data)).toBe(false); });
+    await flush(7100);
+    expect(adapter.saveSnapshot).toHaveBeenCalledTimes(1);
+    expect(adapter.saveSnapshot.mock.calls[0][2]).toBe('"v1"');
+    expect(adapter.save).not.toHaveBeenCalled();
+    expect(nav.syncError).toBe(true);
+
+    await reloadTab();
+    expect(nav.data.settings.title).toBe('external update');
+    expect(nav.hasUnsavedChanges).toBe(false);
+    expect(nav.syncError).toBe(true);
+    await act(async () => { expect(await nav.handleSave(fixture('uncommitted edit'))).toBe(false); });
+    expect(nav.data.settings.title).toBe('external update');
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toBe(savedDraft);
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+    expect(adapter.saveSnapshot).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -337,7 +412,9 @@ describe('nav audit round 2: deletion baseline, anonymous payloads, load results
     expect(nav.isDataReady).toBe(true);
     expect(nav.hasUnsavedChanges).toBe(false);
     expect(toast.info).not.toHaveBeenCalled();
-    expect(nav.data.todos).toEqual([]);
+    expect(nav.data.todos ?? []).toEqual([]);
+    expect(nav.data.notes ?? []).toEqual([]);
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toBeNull();
   });
 
   it('still merges unsaved local todos when an old cloud JSON lacks the arrays', async () => {
@@ -353,12 +430,15 @@ describe('nav audit round 2: deletion baseline, anonymous payloads, load results
   it('drops in-memory notes and todos when the post-logout snapshot is anonymous', async () => {
     await mount();
     expect(nav.data.notes?.[0].content).toBe('secret');
+    await act(async () => nav.handlePinLink(nav.data.categories[0].links[0]));
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toContain('secret');
     adapter.load.mockResolvedValue(anonymous());
     await authFlip(false);
     await act(async () => nav.handlePinLink(nav.data.categories[0].links[0]));
-    expect(nav.data.notes).toEqual([]);
-    expect(nav.data.todos).toEqual([]);
-    expect(localStorage.getItem(LOCAL_DATA_KEY)).not.toContain('secret');
+    expect(nav.data.notes ?? []).toEqual([]);
+    expect(nav.data.todos ?? []).toEqual([]);
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toBeNull();
   });
   it('applies a missing remote file so a new storage location becomes ready and can be initialized', async () => {
     localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(github('a.json')));
@@ -430,19 +510,22 @@ describe('nav audit round 2: settings draft follows the snapshot it was built fr
   it('blocks an edited anonymous draft from wiping todos and notes after logging in', async () => {
     useUIStore.setState({ authLoggedIn: false });
     adapter.load.mockResolvedValue(anonymous());
-    adapter.save.mockResolvedValue(false);
     await mount(<Harness dialog />);
     await openSettings();
     await editTitle('anonymous edit');
-    await click(button('保存并同步'));
+    await keydown(draftTitle()!, { key: 's', ctrlKey: true });
     await flush(405);
+    expect(adapter.saveSnapshot).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(API_DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(LOCAL_DATA_KEY)).toBeNull();
+
     adapter.load.mockResolvedValue(fixture());
-    adapter.save.mockResolvedValue(true);
     await authFlip(true);
     expect(nav.data.todos?.map(todo => todo.id)).toEqual(['todo']);
-    expect(button('同步失败')).toBeDisabled();
+    expect(nav.data.notes?.map(note => note.id)).toEqual(['note']);
     expect(document.body.textContent).toContain('请关闭后重新打开设置');
-    expect(adapter.save).toHaveBeenCalledTimes(1);
+    await keydown(draftTitle()!, { key: 's', ctrlKey: true });
+    expect(adapter.saveSnapshot).not.toHaveBeenCalled();
   });
 
   it('keeps the settings tabs mounted while the snapshot refreshes after a save', async () => {
@@ -460,7 +543,7 @@ describe('nav audit round 2: settings draft follows the snapshot it was built fr
     await mount(<Harness dialog />);
     await openSettings();
     const inline = document.querySelector<HTMLInputElement>('input[aria-label="inline edit"]')!;
-    inline.focus();
+    await act(async () => inline.focus());
     await keydown(inline, { key: 'Escape' });
     await flush(10);
     expect(useUIStore.getState().isSettingsOpen).toBe(true);

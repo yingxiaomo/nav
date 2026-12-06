@@ -51,15 +51,20 @@
 | **📌 书签管理** | 嵌套文件夹 · 拖拽排序 · 浏览器书签导入 · 右键编辑 · 图标自动识别 |
 | **📡 服务监控** | HTTP 健康巡检 · ICMP Ping · HTTPS 自签证书支持 · HEAD→GET 自动降级 · 在线率统计 |
 | **🐳 Docker 管理** | 容器列表/状态 · 实时日志流 · 启动/停止/重启 · 自定义别名和跳转地址 · 拖拽排序 |
-| **🔔 告警通知** | 服务离线自动推送 · 支持 Apprise（Telegram/Discord/Slack 等） · 冷却防刷 |
+| **🔔 告警通知** | 服务离线自动推送 · 支持 Apprise（Discord/Slack 等） · 冷却防刷 |
 | **☁️ 多端同步** | GitHub 仓库 / Gist / S3·R2 / WebDAV / Dropbox / Google Drive / 本地后端 |
 | **🔍 聚合搜索** | 书签 · 笔记 · 监控目标 · Docker 容器 · 外部搜索引擎 |
-| **⚡ 效率工具** | 命令面板（⌘K） · SSH 网页终端 · AI 对话面板 · 待办 · 笔记 · 自定义壁纸 · 快捷键 · 多主题 |
+| **⚡ 效率工具** | 命令面板（⌘K） · SSH 网页终端 · 待办 · 笔记 · 自定义壁纸 · 快捷键 · 多主题 |
 
 ## 🚀 快速开始（Docker 全合一）
 
+全新部署先生成初始化密钥（已有管理员的实例无需设置）：
+
 ```bash
+export NAV_BOOTSTRAP_SECRET="$(openssl rand -hex 32)"
 docker run -d \
+  --stop-timeout 30 \
+  -e NAV_BOOTSTRAP_SECRET \
   -p 8642:8642 \
   -v ./data:/app/data \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -74,14 +79,19 @@ services:
     image: ghcr.io/yingxiaomo/nav:latest
     ports:
       - "8642:8642"
+    environment:
+      - NAV_BOOTSTRAP_SECRET=${NAV_BOOTSTRAP_SECRET:-}
     volumes:
       - ./data:/app/data
       # Docker 管理功能需要挂载 socket（可选）
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
+    stop_grace_period: 30s
 ```
 
-打开 **http://localhost:8642** 设置管理员密码，管理后台在 **/admin**。首次初始化只在服务启动后 15 分钟内开放（防止同网段的人抢先注册管理员），超时请重启容器后再设置。
+使用 Compose 时，先在同一终端导出上面的 `NAV_BOOTSTRAP_SECRET` 再运行 `docker compose up -d`。打开 **http://localhost:8642**（或 **/admin**），在初始化表单中填入该密钥并创建管理员账号。首次初始化必须提供此密钥，且只在服务启动后 15 分钟内开放；超时请重启服务。管理员创建成功后可移除该环境变量，不影响已有账号或登录。
+
+升级后请刷新旧标签页。直接调用 `PUT /api/v1/data` 的客户端须先用登录态获取 `GET /api/v1/data` 的 `ETag`，再原样带入 `If-Match`；收到 `412` 时应先核对新数据，不能直接重试旧快照。全量 JSON 备份的导出和导入均以 10 MiB 为上限。
 
 ## 🌐 静态托管部署（纯前端，无需后端）
 
@@ -163,6 +173,7 @@ npx gh-pages -d out --nojekyll   # 或手动把 out/ 推到 gh-pages 分支（�
 | `DATABASE_URL` | `./data/nav.db` | SQLite 数据库路径 |
 | `UPLOAD_DIR` | `./data/uploads` | 文件上传目录 |
 | `DATA_DIR` | `./data` | 数据目录（Docker 元数据、SSH 主机密钥等） |
+| `NAV_BOOTSTRAP_SECRET` | *(未设置)* | 首次初始化必需的独立强随机密钥（如 `openssl rand -hex 32`）；已有管理员时无需设置。 |
 | `NAV_SECRET_KEY` | *(未设置)* | 可选。设置后，敏感凭证（SSH / 设备密码）以 AES-256-GCM 加密落库。用任意强随机串即可（如 `openssl rand -hex 32`）。不设则明文存储（向后兼容）。更换此值会使已加密的旧凭证无法解密。 |
 
 > 以上仅全合一（后端）模式相关；静态托管无需任何环境变量。

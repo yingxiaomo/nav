@@ -67,10 +67,6 @@ func DialSSH(ctx context.Context, addr string, config *ssh.ClientConfig) (*ssh.C
 	return ssh.NewClient(conn, chans, reqs), nil
 }
 
-func (e *SSHExec) ExecSSH(host, username, password, cmd string) (string, error) {
-	return e.ExecSSHContext(context.Background(), host, username, password, cmd)
-}
-
 func (e *SSHExec) ExecSSHContext(ctx context.Context, host, username, password, cmd string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

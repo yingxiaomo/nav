@@ -15,6 +15,9 @@ permissions:
   contents: read
   packages: write
 
+env:
+  IMAGE: ghcr.io/yingxiaomo/nav
+
 jobs:
   # 质量门禁：测试不过不发布（发布此前与测试是两个独立 workflow，红测照发）
   test:
@@ -27,6 +30,8 @@ jobs:
     name: All-in-one image
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
 
@@ -44,14 +49,15 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/yingxiaomo/nav
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=,suffix=,format=short
             type=semver,pattern={{version}}
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/latest' }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -63,10 +69,43 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+  finalize:
+    name: Promote and clean up images
+    needs: all-in-one
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-nav-mutable
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        if: github.ref == 'refs/heads/main'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote current main image
+        if: github.ref == 'refs/heads/main'
+        env:
+          DIGEST: ${{ needs.all-in-one.outputs.digest }}
+        run: |
+          main_tip=$(git ls-remote --exit-code origin refs/heads/main)
+          if [[ "$main_tip" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            echo "Skipping promotion because main has moved."
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE:main" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
       - name: Clean up old versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
-        # 保留最新 10 个镜像 + 受保护 tag，按 digest 连同多架构子清单一起保留
         run: bash .github/scripts/cleanup-ghcr.sh "$OWNER" nav 10
 
